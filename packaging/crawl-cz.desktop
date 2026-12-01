@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Crawl
+Comment=Dungeon Crawl Stone Soup on the CardputerZero (unofficial front end)
+Exec=/usr/bin/crawl-cz
+Icon=share/images/crawl-cz.png
+Terminal=false
+Categories=Game;
+StartupNotify=false

@@ -1,0 +1,1100 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * crawl-cz: an unofficial Dungeon Crawl Stone Soup front end for the
+ * M5Stack CardputerZero.
+ *
+ * Runs the distro's console Crawl (/usr/games/crawl, Debian package
+ * "crawl") in an 80x24 terminal drawn directly on the 320x170 framebuffer.
+ * Crawl itself is not part of this program.
+ *
+ *   Fit    4x7 px cells: the whole 80x24 screen (320x168)
+ *   Medium map at 5x8, full stats panel beside it, 4 message lines
+ *   Large  map at 6x10, squeezed stats and wrapped messages beside it
+ *   XL     map at 8x13 around the player, key stats, 2 message lines
+ *
+ * Full-screen menus and text are shown on their own in the zoom font.
+ */
+#define _DEFAULT_SOURCE
+#define _XOPEN_SOURCE 700
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pty.h>
+#include <pwd.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include <vterm.h>
+
+#include "fb.h"
+#include "fonts.h"
+#include "input.h"
+
+#ifndef CZ_VERSION
+#define CZ_VERSION "dev"
+#endif
+
+#define TERM_COLS 80
+#define TERM_ROWS 24
+#define CRAWL_BIN "/usr/games/crawl"
+#define ESC_HOLD_MS 1200
+
+/* ---------- colours ---------- */
+#define C_BG      0x000000
+#define C_FG      0xc8c8c8
+#define C_ACCENT  0xffb000
+#define C_DIM     0x707070
+#define C_PANEL   0x1c1c24
+#define C_SEL     0x3a2a00
+
+static const uint32_t palette16[16] = {
+    0x000000, 0xcc3333, 0x33bb33, 0xc8a000, 0x3b6eff, 0xbb44cc, 0x22b5c8, 0xc8c8c8,
+    0x666666, 0xff6655, 0x66ff66, 0xffee55, 0x77aaff, 0xff77ff, 0x66ffff, 0xffffff,
+};
+
+/* ---------- state ---------- */
+typedef enum { V_FIT, V_MEDIUM, V_LARGE, V_XL, V_COUNT } view_t;
+typedef enum { S_MENU, S_HELP, S_TERM, S_OVERLAY } screen_t;
+
+static fb_t g_fb;
+static input_t g_in;
+static int g_headless;
+static volatile sig_atomic_t g_quit;
+
+static VTerm *g_vt;
+static VTermScreen *g_vs;
+static int g_pty = -1;
+static pid_t g_child = -1;
+static VTermPos g_cursor;
+static int g_cursor_visible = 1;
+static int g_dirty = 1;
+static view_t g_view = V_FIT;
+static int g_vx, g_vy;                 /* top-left of the zoomed map window */
+static screen_t g_screen = S_MENU;
+static int g_menu_sel;
+static int g_overlay_sel;
+static char g_toast[64];
+static long g_toast_until;
+static long g_esc_down_at = -1;
+static int g_esc_hold_fired;
+static char g_status_msg[96];
+static int g_ended;                    /* session over, waiting for a key */
+
+static long now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+static void toast(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_toast, sizeof g_toast, fmt, ap);
+    va_end(ap);
+    g_toast_until = now_ms() + 1400;
+    g_dirty = 1;
+}
+
+/* ---------- drawing ---------- */
+static const glyph_t *find_glyph(const font_t *f, uint32_t cp)
+{
+    int lo = 0, hi = f->count - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (f->glyphs[mid].cp == cp) return &f->glyphs[mid];
+        if (f->glyphs[mid].cp < cp) lo = mid + 1; else hi = mid - 1;
+    }
+    return NULL;
+}
+
+/* Box drawing is drawn to the full cell so lines join across line spacing.
+ * Returns arms as bits: 1 left, 2 right, 4 up, 8 down; 0 if not a box char. */
+static int box_arms(uint32_t cp)
+{
+    switch (cp) {
+    case 0x2500: case 0x2501: case 0x2550: return 1 | 2;
+    case 0x2502: case 0x2503: case 0x2551: return 4 | 8;
+    case 0x250C: case 0x250F: case 0x2554: case 0x256D: return 2 | 8;
+    case 0x2510: case 0x2513: case 0x2557: case 0x256E: return 1 | 8;
+    case 0x2514: case 0x2517: case 0x255A: case 0x2570: return 2 | 4;
+    case 0x2518: case 0x251B: case 0x255D: case 0x256F: return 1 | 4;
+    case 0x251C: case 0x2523: case 0x2560: return 2 | 4 | 8;
+    case 0x2524: case 0x252B: case 0x2563: return 1 | 4 | 8;
+    case 0x252C: case 0x2533: case 0x2566: return 1 | 2 | 8;
+    case 0x2534: case 0x253B: case 0x2569: return 1 | 2 | 4;
+    case 0x253C: case 0x254B: case 0x256C: return 1 | 2 | 4 | 8;
+    }
+    return 0;
+}
+
+static int draw_special(int x, int y, int cw, int chh, uint32_t cp, uint32_t fg)
+{
+    int arms = box_arms(cp);
+    int cx = x + (cw - 1) / 2, cy = y + (chh - 1) / 2;
+    if (arms) {
+        if (arms & 1) fb_rect(&g_fb, x, cy, cx - x + 1, 1, fg);
+        if (arms & 2) fb_rect(&g_fb, cx, cy, x + cw - cx, 1, fg);
+        if (arms & 4) fb_rect(&g_fb, cx, y, 1, cy - y + 1, fg);
+        if (arms & 8) fb_rect(&g_fb, cx, cy, 1, y + chh - cy, fg);
+        return 1;
+    }
+    if (cp == 0x2588) { fb_rect(&g_fb, x, y, cw, chh, fg); return 1; }
+    if (cp >= 0x2591 && cp <= 0x2593) {
+        for (int yy = 0; yy < chh; yy++)
+            for (int xx = 0; xx < cw; xx++) {
+                int on = cp == 0x2592 ? ((xx + yy) & 1)
+                       : cp == 0x2591 ? ((xx & 1) && !(yy & 1)) : !((xx & 1) && !(yy & 1));
+                if (on && x + xx >= 0 && x + xx < SCREEN_W && y + yy >= 0 && y + yy < SCREEN_H)
+                    g_fb.px[(y + yy) * SCREEN_W + x + xx] = fg;
+            }
+        return 1;
+    }
+    return 0;
+}
+
+/* Draw one cell of size cw x ch; the glyph sits at the top-left. */
+static void draw_cell(const font_t *f, int x, int y, int cw, int chh, uint32_t cp,
+                      uint32_t fg, uint32_t bg, int underline)
+{
+    fb_rect(&g_fb, x, y, cw, chh, bg);
+    if (cp > ' ' && !draw_special(x, y, cw, chh, cp, fg)) {
+        const glyph_t *g = find_glyph(f, cp);
+        if (!g) g = find_glyph(f, '?');
+        if (g) {
+            for (int r = 0; r < f->h && r < chh; r++) {
+                uint8_t bits = g->rows[r];
+                if (!bits) continue;
+                int py = y + r;
+                if (py < 0 || py >= SCREEN_H) continue;
+                for (int c = 0; c < f->w; c++)
+                    if (bits & (0x80 >> c)) {
+                        int px = x + c;
+                        if (px >= 0 && px < SCREEN_W) g_fb.px[py * SCREEN_W + px] = fg;
+                    }
+            }
+        }
+    }
+    if (underline) fb_rect(&g_fb, x, y + chh - 1, cw, 1, fg);
+}
+
+static int draw_text(const font_t *f, int x, int y, const char *s, uint32_t fg, uint32_t bg)
+{
+    for (; *s; s++, x += f->w) draw_cell(f, x, y, f->w, f->h, (unsigned char)*s, fg, bg, 0);
+    return x;
+}
+
+static void draw_text_center(const font_t *f, int y, const char *s, uint32_t fg, uint32_t bg)
+{
+    int w = (int)strlen(s) * f->w;
+    draw_text(f, (SCREEN_W - w) / 2, y, s, fg, bg);
+}
+
+/* ---------- terminal ---------- */
+static uint32_t vcolor_rgb(VTermColor c, int fg)
+{
+    if (fg ? VTERM_COLOR_IS_DEFAULT_FG(&c) : VTERM_COLOR_IS_DEFAULT_BG(&c))
+        return fg ? C_FG : C_BG;
+    if (VTERM_COLOR_IS_INDEXED(&c) && c.indexed.idx < 16) return palette16[c.indexed.idx];
+    vterm_screen_convert_color_to_rgb(g_vs, &c);
+    return ((uint32_t)c.rgb.red << 16) | ((uint32_t)c.rgb.green << 8) | c.rgb.blue;
+}
+
+static int cb_damage(VTermRect r, void *u) { (void)r; (void)u; g_dirty = 1; return 1; }
+static int cb_movecursor(VTermPos pos, VTermPos old, int visible, void *u)
+{
+    (void)old; (void)u;
+    g_cursor = pos;
+    g_cursor_visible = visible;
+    g_dirty = 1;
+    return 1;
+}
+static int cb_settermprop(VTermProp p, VTermValue *v, void *u)
+{
+    (void)u;
+    if (p == VTERM_PROP_CURSORVISIBLE) { g_cursor_visible = v->boolean; g_dirty = 1; }
+    return 1;
+}
+static int cb_bell(void *u) { (void)u; return 1; }
+
+static VTermScreenCallbacks screen_cbs = {
+    .damage = cb_damage,
+    .movecursor = cb_movecursor,
+    .settermprop = cb_settermprop,
+    .bell = cb_bell,
+};
+
+static void vt_output(const char *s, size_t len, void *u)
+{
+    (void)u;
+    while (len > 0 && g_pty >= 0) {
+        ssize_t w = write(g_pty, s, len);
+        if (w < 0) { if (errno == EINTR || errno == EAGAIN) continue; break; }
+        s += w; len -= (size_t)w;
+    }
+}
+
+static void term_init(void)
+{
+    g_vt = vterm_new(TERM_ROWS, TERM_COLS);
+    vterm_set_utf8(g_vt, 1);
+    vterm_output_set_callback(g_vt, vt_output, NULL);
+    g_vs = vterm_obtain_screen(g_vt);
+    vterm_screen_set_callbacks(g_vs, &screen_cbs, NULL);
+    VTermState *st = vterm_obtain_state(g_vt);
+    vterm_state_set_bold_highbright(st, 1);
+    for (int i = 0; i < 16; i++) {
+        VTermColor c;
+        vterm_color_rgb(&c, (palette16[i] >> 16) & 0xff, (palette16[i] >> 8) & 0xff, palette16[i] & 0xff);
+        vterm_state_set_palette_color(st, i, &c);
+    }
+    vterm_screen_reset(g_vs, 1);
+}
+
+static void term_reset(void)
+{
+    vterm_screen_reset(g_vs, 1);
+    g_cursor.row = g_cursor.col = 0;
+    g_cursor_visible = 1;
+    g_vx = g_vy = 0;
+}
+
+static void term_send(const char *s, size_t n) { vt_output(s, n, NULL); }
+
+static const char *home_dir(void)
+{
+    const char *h = getenv("HOME");
+    if (h && *h) return h;
+    struct passwd *pw = getpwuid(getuid());
+    return pw ? pw->pw_dir : "/tmp";
+}
+
+static int start_session(char *const argv[])
+{
+    struct winsize ws = {.ws_row = TERM_ROWS, .ws_col = TERM_COLS,
+                         .ws_xpixel = TERM_COLS * 4, .ws_ypixel = TERM_ROWS * 7};
+    int master;
+    term_reset();
+    pid_t pid = forkpty(&master, NULL, NULL, &ws);
+    if (pid < 0) {
+        snprintf(g_status_msg, sizeof g_status_msg, "Could not open a terminal (%s)", strerror(errno));
+        return -1;
+    }
+    if (pid == 0) {
+        setenv("TERM", "xterm-256color", 1);
+        setenv("COLORTERM", "truecolor", 1);
+        unsetenv("COLUMNS");
+        unsetenv("LINES");
+        if (chdir(home_dir()) != 0) { /* not fatal */ }
+        execvp(argv[0], argv);
+        fprintf(stderr, "\r\ncrawl-cz: cannot run %s: %s\r\n", argv[0], strerror(errno));
+        sleep(3);
+        _exit(127);
+    }
+    fcntl(master, F_SETFL, fcntl(master, F_GETFL) | O_NONBLOCK);
+    fcntl(master, F_SETFD, FD_CLOEXEC);
+    g_pty = master;
+    g_child = pid;
+    g_ended = 0;
+    g_screen = S_TERM;
+    g_dirty = 1;
+    return 0;
+}
+
+static void end_session(int kill_child)
+{
+    if (g_child > 0) {
+        if (kill_child) {
+            kill(g_child, SIGHUP);
+            for (int i = 0; i < 20; i++) {
+                if (waitpid(g_child, NULL, WNOHANG) == g_child) { g_child = -1; break; }
+                usleep(50000);
+            }
+            if (g_child > 0) { kill(g_child, SIGKILL); waitpid(g_child, NULL, 0); }
+        } else {
+            waitpid(g_child, NULL, 0);
+        }
+    }
+    g_child = -1;
+    if (g_pty >= 0) close(g_pty);
+    g_pty = -1;
+    g_screen = S_MENU;
+    g_dirty = 1;
+}
+
+static const char *crawl_bin(void)
+{
+    const char *b = getenv("CZ_CRAWL");          /* testing override */
+    return b && *b ? b : CRAWL_BIN;
+}
+
+static void launch_crawl(void)
+{
+    const char *bin = crawl_bin();
+    if (access(bin, X_OK) != 0) {
+        snprintf(g_status_msg, sizeof g_status_msg, "Crawl not found. Run: sudo apt install crawl");
+        g_dirty = 1;
+        return;
+    }
+    char *argv[] = {(char *)bin, NULL};
+    if (start_session(argv) == 0) toast("Fn+Tab: zoom   hold Esc: menu");
+}
+
+/* ---------- key -> terminal bytes ---------- */
+static void send_key_to_term(const key_event_t *k)
+{
+    char buf[16];
+    int n = 0;
+    VTermModifier vm = VTERM_MOD_NONE;
+    if (k->mods & MOD_CTRL) vm |= VTERM_MOD_CTRL;
+    if (k->mods & MOD_ALT) vm |= VTERM_MOD_ALT;
+    if (k->mods & MOD_SHIFT) vm |= VTERM_MOD_SHIFT;
+
+    switch (k->type) {
+    case K_CHAR: {
+        uint32_t c = k->ch;
+        if (k->mods & MOD_ALT) buf[n++] = 0x1b;           /* Meta = ESC prefix */
+        if ((k->mods & MOD_CTRL) && c < 128) {
+            if (c >= 'a' && c <= 'z') c -= 'a' - 1;
+            else if (c >= '@' && c <= '_') c -= '@';
+            else if (c == ' ') c = 0;
+            buf[n++] = (char)c;
+        } else if (c < 0x80) {
+            buf[n++] = (char)c;
+        } else {                                          /* UTF-8 */
+            if (c < 0x800) { buf[n++] = (char)(0xc0 | (c >> 6)); }
+            else { buf[n++] = (char)(0xe0 | (c >> 12)); buf[n++] = (char)(0x80 | ((c >> 6) & 0x3f)); }
+            buf[n++] = (char)(0x80 | (c & 0x3f));
+        }
+        term_send(buf, (size_t)n);
+        return;
+    }
+    case K_ENTER: term_send("\r", 1); return;
+    case K_BACKSPACE: term_send("\x7f", 1); return;
+    case K_ESC: term_send("\x1b", 1); return;
+    case K_TAB: term_send("\t", 1); return;
+    /* Arrows go to Crawl as real arrow keys; Shift+arrow runs (H J K L). */
+    case K_UP: case K_DOWN: case K_LEFT: case K_RIGHT: {
+        static const char run[] = "KJHL";
+        static const VTermKey vk[] = {VTERM_KEY_UP, VTERM_KEY_DOWN, VTERM_KEY_LEFT, VTERM_KEY_RIGHT};
+        int i = k->type - K_UP;
+        if ((k->mods & MOD_SHIFT) && !(k->mods & (MOD_CTRL | MOD_ALT))) { term_send(&run[i], 1); return; }
+        vterm_keyboard_key(g_vt, vk[i], vm & ~VTERM_MOD_SHIFT);
+        return;
+    }
+    case K_HOME: vterm_keyboard_key(g_vt, VTERM_KEY_HOME, vm); return;
+    case K_END:  vterm_keyboard_key(g_vt, VTERM_KEY_END, vm); return;
+    case K_PGUP: vterm_keyboard_key(g_vt, VTERM_KEY_PAGEUP, vm); return;
+    case K_PGDN: vterm_keyboard_key(g_vt, VTERM_KEY_PAGEDOWN, vm); return;
+    case K_DEL:  vterm_keyboard_key(g_vt, VTERM_KEY_DEL, vm); return;
+    }
+}
+
+/* ---------- terminal rendering ---------- */
+static const font_t *view_font(view_t v)
+{
+    return v == V_FIT ? &font_small : v == V_MEDIUM ? &font_medium : v == V_LARGE ? &font_large : &font_xl;
+}
+static int view_cell_h(view_t v) { return v == V_FIT ? 7 : view_font(v)->h; }
+
+static void render_term_cell(const font_t *f, int cw, int chh, int px, int py, int row, int col)
+{
+    VTermScreenCell cell;
+    VTermPos pos = {.row = row, .col = col};
+    vterm_screen_get_cell(g_vs, pos, &cell);
+    uint32_t fg = vcolor_rgb(cell.fg, 1), bg = vcolor_rgb(cell.bg, 0);
+    if (cell.attrs.reverse) { uint32_t t = fg; fg = bg; bg = t; }
+    int is_cursor = g_cursor_visible && row == g_cursor.row && col == g_cursor.col;
+    if (is_cursor) { bg = fg == C_BG ? C_FG : fg; fg = C_BG; if (bg == C_BG) bg = C_FG; }
+    uint32_t cp = cell.chars[0] ? cell.chars[0] : ' ';
+    draw_cell(f, px, py, cw, chh, cp, fg, bg, cell.attrs.underline && !is_cursor);
+}
+
+/* ---------- Crawl screen layout ----------
+ * At 80x24 Crawl's console UI is: the map viewport at the top left (33x17,
+ * always centred on the player), the stats panel to its right (starting at
+ * the "Health:" column), and the message window below (rows 17..23). Full
+ * screen menus (inventory, character creation, help) replace all of it.
+ */
+static uint32_t cell_ch(int r, int c)
+{
+    VTermScreenCell cell;
+    vterm_screen_get_cell(g_vs, (VTermPos){.row = r, .col = c}, &cell);
+    return cell.chars[0] ? cell.chars[0] : ' ';
+}
+
+static int match_at(int r, int c, const char *s)
+{
+    for (; *s; s++, c++)
+        if (c >= TERM_COLS || cell_ch(r, c) != (unsigned char)*s) return 0;
+    return 1;
+}
+
+typedef struct { int hud_x, hud_top, map_w, map_h, msg_top; } layout_t;
+
+static int detect_game(layout_t *L)
+{
+    for (int r = 0; r < 6; r++)
+        for (int c = 20; c < 60; c++) {
+            int hp = match_at(r, c, "Health:") ? 1 : match_at(r, c, "HP:") ? 2 : 0;
+            if (!hp) continue;
+            if (!(match_at(r + 1, c, "Magic:") || match_at(r + 1, c, "MP:"))) continue;
+            L->hud_x = c;
+            L->hud_top = 0;
+            L->map_w = c - 4 > 9 ? c - 4 : c;
+            L->msg_top = TERM_ROWS - 7;
+            L->map_h = L->msg_top;
+            return 1;
+        }
+    return 0;
+}
+
+/* A panel line: cells taken from one terminal row (not necessarily
+ * contiguous, since long runs of spaces are squeezed). */
+typedef struct { short row, n, indent; short col[TERM_COLS]; } pline_t;
+
+static int is_bar(uint32_t c) { return c == '=' || c == '-' || c == ' ' || c == '.' || c == 0xB7; }
+
+/* Turn terminal row `row`, columns c0..c1-1, into lines of at most `width`
+ * cells: runs of 3+ spaces shrink to 2, a trailing bar (====, -----) that
+ * doesn't fit is cut, anything else word-wraps with a 2-cell indent. */
+static int panel_row(int row, int c0, int c1, int width, int squeeze, pline_t *out, int max)
+{
+    uint32_t ch[TERM_COLS];
+    short cols[TERM_COLS];
+    int n = 0, sp = 0;
+    for (int c = c0; c < c1 && c < TERM_COLS; c++) {
+        ch[c] = cell_ch(row, c);
+        if (ch[c] == ' ') { if (++sp <= 2 || !squeeze) cols[n++] = (short)c; }
+        else { sp = 0; cols[n++] = (short)c; }
+    }
+    int keep_cursor = g_cursor_visible && g_cursor.row == row;
+    while (n > 0 && ch[cols[n - 1]] == ' ' && !(keep_cursor && cols[n - 1] == g_cursor.col)) n--;
+    if (n == 0) return 0;
+    if (n > width) {
+        int bar = 1;
+        for (int i = width; i < n; i++) if (!is_bar(ch[cols[i]])) { bar = 0; break; }
+        if (bar) n = width;
+    }
+    int k = 0, pos = 0, ind = 0;
+    while (pos < n && k < max) {
+        int w = width - ind, len = n - pos;
+        if (len > w) {
+            len = w;
+            for (int j = w; j > w / 2; j--) if (ch[cols[pos + j]] == ' ') { len = j; break; }
+        }
+        out[k].row = (short)row;
+        out[k].indent = (short)ind;
+        out[k].n = (short)len;
+        memcpy(out[k].col, cols + pos, sizeof(short) * (size_t)len);
+        k++;
+        pos += len;
+        while (pos < n && ch[cols[pos]] == ' ') pos++;
+        ind = 2;
+    }
+    return k;
+}
+
+static void draw_pline(const font_t *f, int cw, int chh, int x, int y, const pline_t *L)
+{
+    for (int i = 0; i < L->n; i++)
+        render_term_cell(f, cw, chh, x + (L->indent + i) * cw, y, L->row, L->col[i]);
+}
+
+/* The newest message lines, wrapped to `width`; fills out[] in order and
+ * returns how many (at most max, keeping the newest). */
+static int message_lines(const layout_t *L, int width, pline_t *out, int max)
+{
+    static pline_t tmp[TERM_ROWS * 3];
+    int last = L->msg_top - 1;
+    for (int r = L->msg_top; r < TERM_ROWS; r++) {
+        int blank = 1;
+        for (int c = 0; c < TERM_COLS && blank; c++) if (cell_ch(r, c) != ' ') blank = 0;
+        if (!blank || (g_cursor_visible && g_cursor.row == r)) last = r;
+    }
+    int n = 0;
+    for (int r = L->msg_top; r <= last; r++) {
+        int got = panel_row(r, 0, TERM_COLS, width, 0, tmp + n, 3);
+        if (got == 0) tmp[n++] = (pline_t){.row = (short)r, .n = 0};
+        else n += got;
+    }
+    int from = n > max ? n - max : 0;
+    for (int i = from; i < n; i++) out[i - from] = tmp[i];
+    return n - from;
+}
+
+static void draw_map(const layout_t *L, const font_t *f, int cw, int chh, int x0, int y0, int r0, int rows)
+{
+    for (int r = 0; r < rows; r++)
+        for (int c = 0; c < L->map_w; c++)
+            render_term_cell(f, cw, chh, x0 + c * cw, y0 + r * chh, r0 + r, c);
+}
+
+#define C_RULE 0x262a36
+
+/* Medium: map at 5x8, the full stats panel beside it, 4 message lines. */
+static void render_game_medium(const layout_t *L)
+{
+    const int cw = 5, chh = 8;
+    draw_map(L, &font_medium, cw, chh, 0, 0, 0, L->map_h);
+    int px = L->map_w * cw + 3, pcols = (SCREEN_W - px) / 4;
+    int map_bottom = L->map_h * chh;
+    fb_rect(&g_fb, px - 2, 0, 1, map_bottom, C_RULE);
+    static pline_t pl[TERM_ROWS * 2];
+    int y = 1;
+    for (int r = L->hud_top; r < L->map_h && y + 7 <= map_bottom; r++) {
+        int got = panel_row(r, L->hud_x, TERM_COLS, pcols, 1, pl, 2);
+        for (int i = 0; i < got && y + 7 <= map_bottom; i++, y += 7) draw_pline(&font_small, 4, 7, px, y, &pl[i]);
+        if (!got) y += 7;
+    }
+    int nmsg = (SCREEN_H - map_bottom - 2) / 7;
+    int got = message_lines(L, TERM_COLS, pl, nmsg);
+    fb_rect(&g_fb, 0, map_bottom, SCREEN_W, 1, C_RULE);
+    y = SCREEN_H - got * 7;
+    for (int i = 0; i < got; i++, y += 7) draw_pline(&font_small, 4, 7, 0, y, &pl[i]);
+}
+
+/* Large: map at 6x10 (fills the height), a squeezed stats panel and the
+ * newest messages, word-wrapped, in the column to the right. */
+static void render_game_large(const layout_t *L)
+{
+    const int cw = 6, chh = 10;
+    int map_rows = L->map_h * chh <= SCREEN_H ? L->map_h : SCREEN_H / chh;
+    int r0 = (L->map_h - map_rows) / 2;
+    draw_map(L, &font_large, cw, chh, 0, (SCREEN_H - map_rows * chh) / 2, r0, map_rows);
+    int px = L->map_w * cw + 3, pcols = (SCREEN_W - px) / 4;
+    const int total = SCREEN_H / 7, min_msg = 5;
+    fb_rect(&g_fb, px - 2, 0, 1, SCREEN_H, C_RULE);
+    static pline_t hud[TERM_ROWS * 2], msg[TERM_ROWS * 3];
+    int nh = 0;
+    for (int r = L->hud_top; r < L->map_h && nh < total - min_msg; r++)
+        nh += panel_row(r, L->hud_x, TERM_COLS, pcols, 1, hud + nh, total - min_msg - nh);
+    int nm = message_lines(L, pcols, msg, total - nh);
+    int y = 0;
+    for (int i = 0; i < nh; i++, y += 7) draw_pline(&font_small, 4, 7, px, y, &hud[i]);
+    int my = SCREEN_H - nm * 7;
+    if (nm) fb_rect(&g_fb, px, my - 2, SCREEN_W - px, 1, C_RULE);
+    for (int i = 0; i < nm; i++, my += 7) draw_pline(&font_small, 4, 7, px, my, &msg[i]);
+}
+
+/* Extra large: 12 map rows around the player at 8x13, key stats down the
+ * right edge, and the two newest message lines along the bottom. */
+static void draw_stat(int x, int *y, const char *label, int r, int c, int maxw)
+{
+    int w = draw_text(&font_small, x, *y, label, C_DIM, C_BG);
+    int n = 0;
+    while (c < TERM_COLS && cell_ch(r, c) == ' ') c++;
+    for (; c < TERM_COLS && cell_ch(r, c) != ' ' && n < maxw - (int)strlen(label); c++, n++)
+        render_term_cell(&font_small, 4, 7, w + n * 4, *y, r, c);
+    *y += 7;
+}
+
+static void render_game_xl(const layout_t *L)
+{
+    const int cw = 8, chh = 13, msg_n = 2;
+    int map_rows = (SCREEN_H - msg_n * 7 - 1) / chh;
+    int pr = L->map_h / 2;                  /* Crawl keeps the player centred */
+    if (g_cursor.row < L->map_h && g_cursor.col < L->map_w) pr = g_cursor.row; /* targeting */
+    int r0 = pr - map_rows / 2;
+    if (r0 < 0) r0 = 0;
+    if (r0 > L->map_h - map_rows) r0 = L->map_h - map_rows;
+    draw_map(L, &font_xl, cw, chh, 0, 0, r0, map_rows);
+    int px = L->map_w * cw + 3, pcols = (SCREEN_W - px) / 4;
+    int map_bottom = map_rows * chh;
+    fb_rect(&g_fb, px - 2, 0, 1, map_bottom, C_RULE);
+    static const struct { const char *find, *label; } stats[] = {
+        {"Health:", "HP "}, {"HP:", "HP "}, {"Magic:", "MP "}, {"MP:", "MP "},
+        {"AC:", "AC "}, {"EV:", "EV "}, {"SH:", "SH "}, {"XL:", "XL "},
+        {"Str:", "Str "}, {"Int:", "Int "}, {"Dex:", "Dex "}, {"Place:", ""},
+    };
+    int y = 1;
+    int last_stat_row = L->hud_top;
+    for (size_t i = 0; i < sizeof stats / sizeof stats[0]; i++)
+        for (int r = L->hud_top; r < L->map_h; r++) {
+            int found = 0;
+            for (int c = L->hud_x; c < TERM_COLS - 3; c++)
+                if (match_at(r, c, stats[i].find)) {
+                    draw_stat(px, &y, stats[i].label, r, c + (int)strlen(stats[i].find), pcols);
+                    if (r > last_stat_row) last_stat_row = r;
+                    found = 1;
+                    break;
+                }
+            if (found) break;
+        }
+    /* below the stats: status lights and the visible-monster list */
+    static pline_t pl[TERM_ROWS * 3];
+    int r = last_stat_row + 1;          /* skip the weapon / quiver lines */
+    while (r < L->map_h && panel_row(r, L->hud_x, TERM_COLS, pcols, 1, pl, 1)) r++;
+    for (; r < L->map_h && y + 7 <= map_bottom; r++) {
+        int got = panel_row(r, L->hud_x, TERM_COLS, pcols, 1, pl, 1);
+        if (got) { draw_pline(&font_small, 4, 7, px, y, &pl[0]); y += 7; }
+    }
+    int got = message_lines(L, TERM_COLS, pl, msg_n);
+    fb_rect(&g_fb, 0, map_bottom, SCREEN_W, 1, C_RULE);
+    y = SCREEN_H - got * 7;
+    for (int i = 0; i < got; i++, y += 7) draw_pline(&font_small, 4, 7, 0, y, &pl[i]);
+}
+
+/* Full-screen text (menus, inventory, character creation, help, the death
+ * screen) in the current zoom font: blank-line runs shrink to one, long
+ * lines wrap, and if it's still too tall Fn+K / Fn+L scroll it. */
+static int g_win_scroll, g_win_max_scroll, g_win_shown, g_win_page = 4;
+static uint32_t g_win_sig;
+
+static void render_text_zoom(void)
+{
+    const font_t *f = view_font(g_view);
+    int cw = f->w, chh = view_cell_h(g_view);
+    const int ox = 2;
+    int cols = (SCREEN_W - ox - 3) / cw, rows_avail = SCREEN_H / chh;
+    static pline_t lines[TERM_ROWS * 4];
+    int nl = 0, prev_blank = 1, cursor_line = -1;
+    uint32_t sig = 2166136261u;
+    for (int r = 0; r < TERM_ROWS; r++) {
+        if (r < 3) for (int c = 0; c < TERM_COLS; c++) sig = (sig ^ cell_ch(r, c)) * 16777619u;
+        int got = panel_row(r, 0, TERM_COLS, cols, 0, lines + nl, 4);
+        if (got == 0) {
+            if (!prev_blank) lines[nl++] = (pline_t){.row = (short)r, .n = 0};
+            prev_blank = 1;
+            continue;
+        }
+        if (g_cursor_visible && g_cursor.row == r) cursor_line = nl + got - 1;
+        nl += got;
+        prev_blank = 0;
+    }
+    while (nl > 0 && lines[nl - 1].n == 0) nl--;
+    if (sig != g_win_sig) { g_win_sig = sig; g_win_scroll = 0; }
+    g_win_page = rows_avail > 2 ? rows_avail - 1 : 1;
+    g_win_max_scroll = nl > rows_avail ? nl - rows_avail : 0;
+    if (cursor_line >= 0) {
+        if (cursor_line < g_win_scroll) g_win_scroll = cursor_line;
+        if (cursor_line >= g_win_scroll + rows_avail) g_win_scroll = cursor_line - rows_avail + 1;
+    }
+    if (g_win_scroll > g_win_max_scroll) g_win_scroll = g_win_max_scroll;
+    if (g_win_scroll < 0) g_win_scroll = 0;
+    g_win_shown = 1;
+    int shown = nl - g_win_scroll < rows_avail ? nl - g_win_scroll : rows_avail;
+    int y = g_win_max_scroll ? 0 : (SCREEN_H - shown * chh) / 2;
+    for (int i = 0; i < shown; i++, y += chh) draw_pline(f, cw, chh, ox, y, &lines[g_win_scroll + i]);
+    if (g_win_max_scroll) {
+        int bh = SCREEN_H * rows_avail / nl;
+        if (bh < 6) bh = 6;
+        int by = (SCREEN_H - bh) * g_win_scroll / g_win_max_scroll;
+        fb_rect(&g_fb, SCREEN_W - 2, 0, 2, SCREEN_H, 0x202020);
+        fb_rect(&g_fb, SCREEN_W - 2, by, 2, bh, C_ACCENT);
+    }
+}
+
+static void render_term(void)
+{
+    const font_t *f = view_font(g_view);
+    int cw = f->w, chh = view_cell_h(g_view);
+    fb_clear(&g_fb, C_BG);
+    g_win_shown = 0;
+    if (g_view == V_FIT) {
+        int oy = (SCREEN_H - TERM_ROWS * chh) / 2;
+        for (int r = 0; r < TERM_ROWS; r++)
+            for (int c = 0; c < TERM_COLS; c++)
+                render_term_cell(f, cw, chh, c * cw, oy + r * chh, r, c);
+        return;
+    }
+    layout_t L;
+    if (!detect_game(&L)) { render_text_zoom(); return; }
+    if (g_view == V_MEDIUM) render_game_medium(&L);
+    else if (g_view == V_LARGE) render_game_large(&L);
+    else render_game_xl(&L);
+}
+
+/* ---------- menu / help / overlay ---------- */
+typedef struct { const char *label; const char *hint; int id; } item_t;
+enum { M_PLAY, M_HELP, M_QUIT };
+
+static int menu_items(item_t *items)
+{
+    int n = 0;
+    items[n++] = (item_t){"Play Crawl", "Dungeon Crawl Stone Soup", M_PLAY};
+    items[n++] = (item_t){"Keys & help", "", M_HELP};
+    items[n++] = (item_t){"Exit", "back to launcher", M_QUIT};
+    return n;
+}
+
+static const char *logo[] = {
+    "  ____                    _ ",
+    " / ___|_ __ __ ___      _| |",
+    "| |   | '__/ _` \\ \\ /\\ / / |",
+    "| |___| | | (_| |\\ V  V /| |",
+    " \\____|_|  \\__,_| \\_/\\_/ |_|",
+};
+
+static void render_menu(void)
+{
+    fb_clear(&g_fb, C_BG);
+    for (int i = 0; i < 5; i++)
+        draw_text_center(&font_small, 4 + i * 7, logo[i], C_ACCENT, C_BG);
+    draw_text_center(&font_small, 42, "Dungeon Crawl Stone Soup for CardputerZero  v" CZ_VERSION, C_DIM, C_BG);
+
+    item_t items[8];
+    int n = menu_items(items);
+    if (g_menu_sel >= n) g_menu_sel = n - 1;
+    const font_t *f = &font_large;
+    int y = 62;
+    for (int i = 0; i < n; i++) {
+        int sel = i == g_menu_sel;
+        uint32_t bg = sel ? C_SEL : C_BG;
+        fb_rect(&g_fb, 8, y - 1, SCREEN_W - 16, f->h + 2, bg);
+        if (sel) fb_rect(&g_fb, 8, y - 1, 2, f->h + 2, C_ACCENT);
+        char num[4] = {(char)('1' + i), ' ', 0};
+        int x = draw_text(f, 14, y, num, sel ? C_ACCENT : C_DIM, bg);
+        x = draw_text(f, x, y, items[i].label, sel ? 0xffffff : C_FG, bg);
+        if (items[i].hint[0]) draw_text(&font_medium, x + 6, y + 1, items[i].hint, C_DIM, bg);
+        y += f->h + 4;
+    }
+    if (g_status_msg[0]) {
+        fb_rect(&g_fb, 0, SCREEN_H - 10, SCREEN_W, 10, 0x401010);
+        draw_text_center(&font_small, SCREEN_H - 8, g_status_msg, 0xffd0d0, 0x401010);
+    } else {
+        char hint[64];
+        snprintf(hint, sizeof hint, "F/X (up/down) or 1-%d to choose, Enter to start", n);
+        draw_text_center(&font_small, SCREEN_H - 8, hint, C_DIM, C_BG);
+    }
+}
+
+static const char *help_lines[] = {
+    "KEYS WHILE PLAYING",
+    "Fn+F/Z/X/C   arrows: move    y u b n  diagonals",
+    "Shift+arrow  run (H J K L)   Tab  auto-fight",
+    "o  auto-explore   .  wait   ?  Crawl's help",
+    "Fn+Tab       zoom: Fit / Medium / Large / XL",
+    "Fn+K / Fn+L  page up/down (scroll long menus)",
+    "Hold Esc     pause menu (zoom, save and exit)",
+    "Ctrl/Alt+key control keys / Meta",
+    "Sym + key    symbols printed on the keys",
+    "",
+    "Games save in ~/.crawl when you exit.",
+    "Options: ~/.crawlrc   Crawl from Debian's",
+    "crawl package (GPL-2.0+). Unofficial port.",
+    "",
+    "Press any key to go back.",
+};
+
+static void render_help(void)
+{
+    fb_clear(&g_fb, C_BG);
+    const font_t *f = &font_medium;
+    int n = (int)(sizeof help_lines / sizeof help_lines[0]);
+    int y = 4;
+    for (int i = 0; i < n; i++, y += f->h + 2)
+        draw_text(f, 6, y, help_lines[i], i == 0 ? C_ACCENT : C_FG, C_BG);
+}
+
+static const char *view_names[V_COUNT] = {"Fit 80x24", "Medium", "Large", "Extra large"};
+enum { O_RESUME, O_ZOOM, O_SAVE, O_COUNT };
+
+static void render_overlay(void)
+{
+    render_term();
+    /* dim background */
+    for (int i = 0; i < SCREEN_W * SCREEN_H; i++) g_fb.px[i] = (g_fb.px[i] >> 2) & 0x3f3f3f;
+    const font_t *f = &font_large;
+    int w = 200, h = 16 + O_COUNT * (f->h + 6) + 6;
+    int x = (SCREEN_W - w) / 2, y = (SCREEN_H - h) / 2;
+    fb_rect(&g_fb, x, y, w, h, C_PANEL);
+    fb_rect(&g_fb, x, y, w, 1, C_ACCENT);
+    draw_text(&font_medium, x + 8, y + 4, "Paused", C_ACCENT, C_PANEL);
+    char zoom[48];
+    snprintf(zoom, sizeof zoom, "Zoom: %s", view_names[g_view]);
+    const char *labels[O_COUNT] = {"Resume", zoom, "Save and exit"};
+    int yy = y + 16;
+    for (int i = 0; i < O_COUNT; i++, yy += f->h + 6) {
+        int sel = i == g_overlay_sel;
+        uint32_t bg = sel ? C_SEL : C_PANEL;
+        fb_rect(&g_fb, x + 6, yy - 2, w - 12, f->h + 4, bg);
+        draw_text(f, x + 12, yy, labels[i], sel ? 0xffffff : C_FG, bg);
+    }
+}
+
+static void render(void)
+{
+    switch (g_screen) {
+    case S_MENU: render_menu(); break;
+    case S_HELP: render_help(); break;
+    case S_TERM:
+        render_term();
+        if (g_ended) {
+            const char *msg = "Session ended - press any key";
+            int w = (int)strlen(msg) * font_medium.w + 12;
+            int x = (SCREEN_W - w) / 2, y = SCREEN_H - font_medium.h - 6;
+            fb_rect(&g_fb, x, y - 2, w, font_medium.h + 4, C_ACCENT);
+            draw_text(&font_medium, x + 6, y, msg, C_BG, C_ACCENT);
+        }
+        break;
+    case S_OVERLAY: render_overlay(); break;
+    }
+    if (g_toast[0] && now_ms() < g_toast_until) {
+        const font_t *f = &font_medium;
+        int w = (int)strlen(g_toast) * f->w + 10;
+        int x = (SCREEN_W - w) / 2, y = g_screen == S_TERM ? 12 : SCREEN_H - f->h - 8;
+        fb_rect(&g_fb, x, y, w, f->h + 4, C_PANEL);
+        fb_rect(&g_fb, x, y, 1, f->h + 4, C_ACCENT);
+        draw_text(f, x + 5, y + 2, g_toast, 0xffffff, C_PANEL);
+    }
+    fb_flush(&g_fb);
+}
+
+/* ---------- input dispatch ---------- */
+static void cycle_view(void)
+{
+    g_view = (view_t)((g_view + 1) % V_COUNT);
+    toast("Zoom: %s", view_names[g_view]);
+}
+
+static void menu_activate(int id)
+{
+    g_status_msg[0] = 0;
+    switch (id) {
+    case M_PLAY: launch_crawl(); break;
+    case M_HELP: g_screen = S_HELP; break;
+    case M_QUIT: g_quit = 1; break;
+    }
+    g_dirty = 1;
+}
+
+static void handle_key(const key_event_t *k)
+{
+    g_dirty = 1;
+    if (k->type == K_ESC) {
+        if (!k->pressed) { g_esc_down_at = -1; if (g_esc_hold_fired) { g_esc_hold_fired = 0; return; } return; }
+        if (!k->repeat) { g_esc_down_at = now_ms(); g_esc_hold_fired = 0; }
+        if (g_esc_hold_fired) return;
+    }
+    switch (g_screen) {
+    case S_MENU: {
+        item_t items[8];
+        int n = menu_items(items);
+        /* The Cardputer's printed arrows are on F, X, Z and C (Fn layer);
+         * accept them without Fn here. Left/right also move through the list. */
+        if (k->type == K_UP || k->type == K_LEFT ||
+            (k->type == K_CHAR && (k->ch == 'k' || k->ch == 'w' || k->ch == 'f' || k->ch == 'z')))
+            g_menu_sel = (g_menu_sel + n - 1) % n;
+        else if (k->type == K_DOWN || k->type == K_RIGHT ||
+                 (k->type == K_CHAR && (k->ch == 'j' || k->ch == 's' || k->ch == 'x' || k->ch == 'c')))
+            g_menu_sel = (g_menu_sel + 1) % n;
+        else if (k->type == K_ENTER || (k->type == K_CHAR && k->ch == ' '))
+            menu_activate(items[g_menu_sel].id);
+        else if (k->type == K_CHAR && k->ch >= '1' && k->ch < (uint32_t)('1' + n)) {
+            g_menu_sel = (int)(k->ch - '1');
+            menu_activate(items[g_menu_sel].id);
+        } else if (k->type == K_ESC && !k->repeat)
+            g_quit = 1;
+        break;
+    }
+    case S_HELP:
+        if (!k->repeat) g_screen = S_MENU;
+        break;
+    case S_TERM:
+        if (g_ended) {
+            if (k->pressed && !k->repeat) { g_ended = 0; g_screen = S_MENU; g_esc_down_at = -1; }
+            break;
+        }
+        /* Tab is Crawl's auto-fight, so zoom is Fn+Tab */
+        if (k->type == K_TAB && (k->mods & MOD_FN)) { cycle_view(); break; }
+        if (k->type == K_ESC && k->repeat) break;   /* held Esc: wait for the hold timer */
+        if (g_win_shown && g_win_max_scroll && (k->type == K_PGUP || k->type == K_PGDN) &&
+            ((k->type == K_PGUP && g_win_scroll > 0) || (k->type == K_PGDN && g_win_scroll < g_win_max_scroll))) {
+            int step = g_win_page;
+            g_win_scroll += k->type == K_PGDN ? step : -step;
+            break;
+        }
+        send_key_to_term(k);
+        break;
+    case S_OVERLAY:
+        if (k->type == K_UP || k->type == K_LEFT ||
+            (k->type == K_CHAR && (k->ch == 'k' || k->ch == 'f' || k->ch == 'z')))
+            g_overlay_sel = (g_overlay_sel + O_COUNT - 1) % O_COUNT;
+        else if (k->type == K_DOWN || k->type == K_RIGHT ||
+                 (k->type == K_CHAR && (k->ch == 'j' || k->ch == 'x' || k->ch == 'c')))
+            g_overlay_sel = (g_overlay_sel + 1) % O_COUNT;
+        else if (k->type == K_TAB && (k->mods & MOD_FN)) cycle_view();
+        else if (k->type == K_ESC && !k->repeat) g_screen = S_TERM;
+        else if (k->type == K_ENTER || (k->type == K_CHAR && k->ch == ' ')) {
+            if (g_overlay_sel == O_RESUME) g_screen = S_TERM;
+            else if (g_overlay_sel == O_ZOOM) cycle_view();
+            else end_session(1);
+        }
+        break;
+    }
+}
+
+static void check_esc_hold(void)
+{
+    if (g_esc_down_at < 0 || g_esc_hold_fired || g_ended) return;
+    if (now_ms() - g_esc_down_at < ESC_HOLD_MS) return;
+    g_esc_hold_fired = 1;
+    if (g_screen == S_TERM) { g_screen = S_OVERLAY; g_overlay_sel = 0; g_dirty = 1; }
+}
+
+/* ---------- scripted mode (testing & store screenshots) ----------
+ * CZ_SCRIPT="wait 1500; type abc\r; key tab; snap /tmp/a.ppm; quit"
+ * keys: enter esc tab up down left right bs; type supports \r \e \t \n.
+ */
+static char *g_script, *g_script_pos;
+static long g_script_next;
+
+static key_event_t key_named(const char *s)
+{
+    key_event_t k = {.pressed = 1};
+    if (!strcmp(s, "enter")) k.type = K_ENTER;
+    else if (!strcmp(s, "esc")) k.type = K_ESC;
+    else if (!strcmp(s, "tab")) k.type = K_TAB;
+    else if (!strcmp(s, "up")) k.type = K_UP;
+    else if (!strcmp(s, "down")) k.type = K_DOWN;
+    else if (!strcmp(s, "left")) k.type = K_LEFT;
+    else if (!strcmp(s, "right")) k.type = K_RIGHT;
+    else if (!strcmp(s, "bs")) k.type = K_BACKSPACE;
+    else if (!strcmp(s, "pgup")) k.type = K_PGUP;
+    else if (!strcmp(s, "pgdn")) k.type = K_PGDN;
+    else if (!strcmp(s, "holdesc")) k.type = -1;
+    else if (!strcmp(s, "zoom")) { k.type = K_TAB; k.mods = MOD_FN; }
+    return k;
+}
+
+static void script_step(void)
+{
+    if (!g_script_pos || now_ms() < g_script_next) return;
+    while (*g_script_pos == ' ' || *g_script_pos == ';') g_script_pos++;
+    if (!*g_script_pos) { g_script_pos = NULL; return; }
+    char *end = strchr(g_script_pos, ';');
+    char cmd[512];
+    size_t len = end ? (size_t)(end - g_script_pos) : strlen(g_script_pos);
+    if (len >= sizeof cmd) len = sizeof cmd - 1;
+    memcpy(cmd, g_script_pos, len);
+    cmd[len] = 0;
+    g_script_pos = end ? end + 1 : g_script_pos + strlen(g_script_pos);
+    g_script_next = now_ms() + 60;
+
+    if (!strncmp(cmd, "wait ", 5)) g_script_next = now_ms() + atol(cmd + 5);
+    else if (!strncmp(cmd, "snap ", 5)) { render(); fb_write_ppm(&g_fb, cmd + 5); }
+    else if (!strcmp(cmd, "quit")) g_quit = 1;
+    else if (!strncmp(cmd, "dump ", 5)) {
+        FILE *df = fopen(cmd + 5, "w");
+        if (df) {
+            for (int r = 0; r < TERM_ROWS; r++) {
+                for (int c = 0; c < TERM_COLS; c++) { uint32_t ch = cell_ch(r, c); fputc(ch < 128 ? (int)ch : '#', df); }
+                fputc('\n', df);
+            }
+            fprintf(df, "cursor %d,%d vis %d\n", g_cursor.row, g_cursor.col, g_cursor_visible);
+            fclose(df);
+        }
+    }
+    else if (!strncmp(cmd, "key ", 4)) {
+        key_event_t k = key_named(cmd + 4);
+        if (k.type == -1) { g_screen = g_screen == S_TERM ? S_OVERLAY : g_screen; g_overlay_sel = 0; g_dirty = 1; }
+        else if (k.type) handle_key(&k);
+    } else if (!strncmp(cmd, "type ", 5)) {
+        for (const char *p = cmd + 5; *p; p++) {
+            key_event_t k = {.type = K_CHAR, .pressed = 1, .ch = (unsigned char)*p};
+            if (*p == '\\' && p[1]) {
+                p++;
+                if (*p == 'r' || *p == 'n') { k.type = K_ENTER; }
+                else if (*p == 'e') { k.type = K_ESC; }
+                else if (*p == 't') { k.type = K_TAB; }
+                else k.ch = (unsigned char)*p;
+            }
+            handle_key(&k);
+            if (k.type == K_ESC) { k.pressed = 0; handle_key(&k); }
+        }
+    }
+}
+
+/* ---------- main ---------- */
+static void on_signal(int s) { (void)s; g_quit = 1; }
+
+static void pump_pty(void)
+{
+    char buf[8192];
+    for (;;) {
+        ssize_t n = read(g_pty, buf, sizeof buf);
+        if (n > 0) {
+            vterm_input_write(g_vt, buf, (size_t)n); g_dirty = 1; continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+        /* EOF / EIO: the program exited */
+        int status = 0;
+        pid_t done = waitpid(g_child, &status, WNOHANG);
+        if (done == g_child) g_child = -1;
+        end_session(1);
+        /* Keep the last screen (tombstone, ssh error...) until a key press. */
+        g_screen = S_TERM;
+        g_ended = 1;
+        g_dirty = 1;
+        return;
+    }
+}
+
+int main(int argc, char **argv)
+{
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--version")) { puts("crawl-cz " CZ_VERSION); return 0; }
+        if (!strcmp(argv[i], "--play")) setenv("CZ_AUTOSTART", "play", 1);
+    }
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+    signal(SIGHUP, on_signal);
+    signal(SIGPIPE, SIG_IGN);
+
+    const char *fbdev = getenv("CZ_FBDEV") ? getenv("CZ_FBDEV") : "/dev/fb0";
+    g_headless = getenv("CZ_HEADLESS") != NULL;
+    if (!g_headless && fb_open(&g_fb, fbdev) != 0) {
+        fprintf(stderr, "crawl-cz: cannot open %s (%s); running headless\n", fbdev, strerror(errno));
+        g_headless = 1;
+    }
+    if (!g_headless) input_open(&g_in);
+    term_init();
+
+    if ((g_script = getenv("CZ_SCRIPT"))) { g_script = strdup(g_script); g_script_pos = g_script; }
+    if (getenv("CZ_AUTOSTART")) launch_crawl();
+
+    long last_render = 0;
+    while (!g_quit) {
+        struct pollfd pfd[INPUT_MAX_FDS + 1];
+        int n = 0, pty_idx = -1;
+        for (int i = 0; i < g_in.nfds; i++) pfd[n++] = (struct pollfd){.fd = g_in.fds[i], .events = POLLIN};
+        if (g_pty >= 0) { pty_idx = n; pfd[n++] = (struct pollfd){.fd = g_pty, .events = POLLIN}; }
+        int timeout = (g_esc_down_at >= 0 || g_toast_until > now_ms() || g_script_pos) ? 30 : 250;
+        if (poll(pfd, (nfds_t)n, timeout) < 0 && errno != EINTR) break;
+
+        for (int i = 0; i < g_in.nfds; i++) {
+            if (!(pfd[i].revents & POLLIN)) continue;
+            key_event_t evs[32];
+            int m = input_read(&g_in, i, evs, 32);
+            for (int j = 0; j < m; j++) handle_key(&evs[j]);
+        }
+        if (pty_idx >= 0 && (pfd[pty_idx].revents & (POLLIN | POLLHUP | POLLERR))) pump_pty();
+        check_esc_hold();
+        script_step();
+        if (g_toast[0] && g_toast_until && now_ms() >= g_toast_until) { g_toast[0] = 0; g_toast_until = 0; g_dirty = 1; }
+
+        long t = now_ms();
+        if (g_dirty && t - last_render >= 33) {
+            render();
+            g_dirty = 0;
+            last_render = t;
+        }
+    }
+
+    if (g_child > 0) end_session(1);
+    fb_clear(&g_fb, C_BG);
+    fb_flush(&g_fb);
+    input_close(&g_in);
+    fb_close(&g_fb);
+    vterm_free(g_vt);
+    free(g_script);
+    return 0;
+}
