@@ -1,12 +1,12 @@
 {
   "package_name": "crawl-cz",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "app_name": "Crawl",
   "bin_name": "crawl-cz",
   "description": "Dungeon Crawl Stone Soup for the CardputerZero (unofficial front end)",
   "store": {
     "summary": "Dungeon Crawl Stone Soup with zoomable map views, fully offline",
-    "description": "Play Dungeon Crawl Stone Soup on the CardputerZero. This unofficial front end runs Debian's console Crawl package in a true 80x24 terminal. The Fit view shows the whole screen in a tiny 4x7 pixel font. Fn+Tab switches to Medium, Large and Extra large views, which enlarge the map and rearrange the stats and messages around it. Arrows move, Tab auto-fights, o auto-explores, and holding Esc opens a pause menu that saves and exits. Crawl is GPL-2.0+ and comes from Debian; this app is not affiliated with the Crawl dev team.",
+    "description": "Play Dungeon Crawl Stone Soup on the CardputerZero. This unofficial front end runs Debian's console Crawl package in a true 80x24 terminal, or, optionally, the graphical tiles version. Fn+Tab switches between Fit, Medium, Large and Extra large views, which enlarge the map and rearrange the stats and messages around it. Arrows move, Tab auto-fights, o auto-explores, and holding Esc opens a pause menu that saves and exits. Crawl and its tile art are GPL-2.0+/CC0 and come from Debian; this app is not affiliated with the Crawl dev team.",
     "categories": [
       "Games"
     ],

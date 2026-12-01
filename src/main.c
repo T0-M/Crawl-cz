@@ -35,6 +35,7 @@
 #include "fb.h"
 #include "fonts.h"
 #include "input.h"
+#include "tiles.h"
 
 #ifndef CZ_VERSION
 #define CZ_VERSION "dev"
@@ -85,6 +86,7 @@ static long g_esc_down_at = -1;
 static int g_esc_hold_fired;
 static char g_status_msg[96];
 static int g_ended;                    /* session over, waiting for a key */
+static int g_tiles;                    /* the session is crawl-tiles, not the terminal */
 
 static long now_ms(void)
 {
@@ -310,6 +312,13 @@ static int start_session(char *const argv[])
 
 static void end_session(int kill_child)
 {
+    if (g_tiles) {
+        tiles_stop();
+        g_tiles = 0;
+        g_screen = S_MENU;
+        g_dirty = 1;
+        return;
+    }
     if (g_child > 0) {
         if (kill_child) {
             kill(g_child, SIGHUP);
@@ -345,6 +354,21 @@ static void launch_crawl(void)
     }
     char *argv[] = {(char *)bin, NULL};
     if (start_session(argv) == 0) toast("Fn+Tab: zoom   hold Esc: menu");
+}
+
+static void launch_tiles(void)
+{
+    char err[96];
+    if (tiles_start(err, sizeof err) != 0) {
+        snprintf(g_status_msg, sizeof g_status_msg, "%s", err);
+        g_dirty = 1;
+        return;
+    }
+    g_tiles = 1;
+    g_ended = 0;
+    g_screen = S_TERM;
+    g_dirty = 1;
+    toast("Fn+Tab: zoom   hold Esc: menu");
 }
 
 /* ---------- key -> terminal bytes ---------- */
@@ -694,6 +718,11 @@ static void render_text_zoom(void)
 
 static void render_term(void)
 {
+    if (g_tiles) {
+        tiles_render(&g_fb, (int)g_view);
+        if (!tiles_ready()) draw_text_center(&font_medium, 80, "Starting Crawl tiles...", C_DIM, C_BG);
+        return;
+    }
     const font_t *f = view_font(g_view);
     int cw = f->w, chh = view_cell_h(g_view);
     fb_clear(&g_fb, C_BG);
@@ -714,12 +743,13 @@ static void render_term(void)
 
 /* ---------- menu / help / overlay ---------- */
 typedef struct { const char *label; const char *hint; int id; } item_t;
-enum { M_PLAY, M_HELP, M_QUIT };
+enum { M_PLAY, M_TILES, M_HELP, M_QUIT };
 
 static int menu_items(item_t *items)
 {
     int n = 0;
-    items[n++] = (item_t){"Play Crawl", "Dungeon Crawl Stone Soup", M_PLAY};
+    items[n++] = (item_t){"Play Crawl", "text, fast", M_PLAY};
+    items[n++] = (item_t){"Play with tiles", tiles_missing() ? "not installed" : "graphics, slower", M_TILES};
     items[n++] = (item_t){"Keys & help", "", M_HELP};
     items[n++] = (item_t){"Exit", "back to launcher", M_QUIT};
     return n;
@@ -777,9 +807,9 @@ static const char *help_lines[] = {
     "Ctrl/Alt+key control keys / Meta",
     "Sym + key    symbols printed on the keys",
     "",
-    "Games save in ~/.crawl when you exit.",
-    "Options: ~/.crawlrc   Crawl from Debian's",
-    "crawl package (GPL-2.0+). Unofficial port.",
+    "Games save in ~/.crawl (shared by both modes).",
+    "Tiles: needs crawl-tiles + xvfb; slower start.",
+    "Crawl from Debian (GPL-2.0+). Unofficial port.",
     "",
     "Press any key to go back.",
 };
@@ -860,6 +890,7 @@ static void menu_activate(int id)
     g_status_msg[0] = 0;
     switch (id) {
     case M_PLAY: launch_crawl(); break;
+    case M_TILES: launch_tiles(); break;
     case M_HELP: g_screen = S_HELP; break;
     case M_QUIT: g_quit = 1; break;
     }
@@ -906,6 +937,12 @@ static void handle_key(const key_event_t *k)
         /* Tab is Crawl's auto-fight, so zoom is Fn+Tab */
         if (k->type == K_TAB && (k->mods & MOD_FN)) { cycle_view(); break; }
         if (k->type == K_ESC && k->repeat) break;   /* held Esc: wait for the hold timer */
+        if (g_tiles) {
+            if ((k->type == K_PGUP || k->type == K_PGDN) && g_view != V_FIT &&
+                tiles_scroll(k->type == K_PGDN ? 1 : -1)) break;
+            tiles_key(k);
+            break;
+        }
         if (g_win_shown && g_win_max_scroll && (k->type == K_PGUP || k->type == K_PGDN) &&
             ((k->type == K_PGUP && g_win_scroll > 0) || (k->type == K_PGDN && g_win_scroll < g_win_max_scroll))) {
             int step = g_win_page;
@@ -1059,7 +1096,9 @@ int main(int argc, char **argv)
     term_init();
 
     if ((g_script = getenv("CZ_SCRIPT"))) { g_script = strdup(g_script); g_script_pos = g_script; }
-    if (getenv("CZ_AUTOSTART")) launch_crawl();
+    if (getenv("CZ_AUTOSTART")) {
+        if (!strcmp(getenv("CZ_AUTOSTART"), "tiles")) launch_tiles(); else launch_crawl();
+    }
 
     long last_render = 0;
     while (!g_quit) {
@@ -1067,7 +1106,8 @@ int main(int argc, char **argv)
         int n = 0, pty_idx = -1;
         for (int i = 0; i < g_in.nfds; i++) pfd[n++] = (struct pollfd){.fd = g_in.fds[i], .events = POLLIN};
         if (g_pty >= 0) { pty_idx = n; pfd[n++] = (struct pollfd){.fd = g_pty, .events = POLLIN}; }
-        int timeout = (g_esc_down_at >= 0 || g_toast_until > now_ms() || g_script_pos) ? 30 : 250;
+        if (g_tiles && tiles_fd() >= 0) pfd[n++] = (struct pollfd){.fd = tiles_fd(), .events = POLLIN};
+        int timeout = g_tiles ? 35 : (g_esc_down_at >= 0 || g_toast_until > now_ms() || g_script_pos) ? 30 : 250;
         if (poll(pfd, (nfds_t)n, timeout) < 0 && errno != EINTR) break;
 
         for (int i = 0; i < g_in.nfds; i++) {
@@ -1077,6 +1117,16 @@ int main(int argc, char **argv)
             for (int j = 0; j < m; j++) handle_key(&evs[j]);
         }
         if (pty_idx >= 0 && (pfd[pty_idx].revents & (POLLIN | POLLHUP | POLLERR))) pump_pty();
+        if (g_tiles) {
+            if (tiles_update()) g_dirty = 1;
+            if (!tiles_running()) {
+                tiles_stop();
+                g_tiles = 0;
+                if (g_screen == S_TERM || g_screen == S_OVERLAY) g_screen = S_MENU;
+                snprintf(g_status_msg, sizeof g_status_msg, "Crawl tiles exited");
+                g_dirty = 1;
+            }
+        }
         check_esc_hold();
         script_step();
         if (g_toast[0] && g_toast_until && now_ms() >= g_toast_until) { g_toast[0] = 0; g_toast_until = 0; g_dirty = 1; }
@@ -1089,7 +1139,7 @@ int main(int argc, char **argv)
         }
     }
 
-    if (g_child > 0) end_session(1);
+    if (g_child > 0 || g_tiles) end_session(1);
     fb_clear(&g_fb, C_BG);
     fb_flush(&g_fb);
     input_close(&g_in);

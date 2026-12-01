@@ -13,6 +13,11 @@ It runs Debian's console Crawl package (`crawl`, `/usr/games/crawl`) in a real *
 | Large | 6×10 px, full map, fills the height | squeezed stats and the newest messages, word-wrapped |
 | Extra large | 8×13 px, 12 rows around you | HP, MP, AC, EV, SH, XL, stats, place and visible monsters, with 2 message lines below |
 
+There are two ways to play, both from the app's menu:
+
+- **Play Crawl** runs the console version described below. It's fast and starts instantly.
+- **Play with tiles** runs Debian's graphical `crawl-tiles` in a hidden virtual display and shows it on the Cardputer. See [Tiles mode](#tiles-mode).
+
 Press **Fn+Tab** to cycle through the views. Plain Tab is Crawl's auto-fight. Full-screen menus and text, such as the inventory, character creation, help and the death screen, are shown on their own in the current zoom font, with long lines word-wrapped. If a menu is still too tall, **Fn+K / Fn+L** scroll it, and a bar on the right shows where you are.
 
 ## Screenshots
@@ -26,6 +31,21 @@ These are real frames from one game, captured at the device's 320×170 resolutio
 | <img src="docs/img/medium@2x.png" width="400" alt="Medium view"> | <img src="docs/img/large@2x.png" width="400" alt="Large view"> |
 | **Extra large** | **Inventory, Medium** |
 | <img src="docs/img/xl@2x.png" width="400" alt="Extra large view"> | <img src="docs/img/inventory@2x.png" width="400" alt="Inventory at Medium zoom"> |
+
+## Tiles mode
+
+crawl-tiles won't open a window as small as 320×170, so the app runs it in a private `Xvfb` display at 1280×680 (4× the screen) with large fonts. It captures that frame about 14 times a second and builds each view from it. Keys are sent with XTest.
+
+| View | Map tiles | Shows |
+|---|---|---|
+| Fit | 8 px | the whole crawl-tiles window at 1/4 size |
+| Medium | 13 px | your whole line of sight, stats stacked on the right, 2 message lines |
+| Large | 19 px | about 17×9 squares, HP/MP, 2 message lines |
+| Extra large | 32 px (the original art) | about 10×5 squares, HP/MP, 1 message line |
+
+Menus and pop-ups (inventory, character creation, help) are zoomed on their own. If one is taller than the screen, Fn+K / Fn+L scroll it. Keys work as they do in the console version. Saves are shared, so you can start a game in one mode and continue it in the other.
+
+Tiles mode needs `crawl-tiles` and `xvfb`, which the Store installs as recommended packages, about 25 MB more. It uses software OpenGL and roughly 230 MB of memory, so it starts more slowly and responds more slowly than the console version.
 
 ## Keys
 
@@ -65,18 +85,18 @@ To install from a `.deb` yourself, use `sudo apt install ./crawl-cz_*.deb` rathe
 On the device, or any arm64 Debian or Ubuntu machine:
 
 ```sh
-sudo apt install build-essential dpkg-dev
+sudo apt install build-essential dpkg-dev libx11-dev libxext-dev libxtst-dev
 make                 # -> build/crawl-cz
 make deb             # -> build/crawl-cz_<version>_arm64.deb
 sudo apt install ./build/crawl-cz_<version>_arm64.deb
 ```
 
-To cross-build on x86-64: `sudo apt install gcc-aarch64-linux-gnu`, then `make CC=aarch64-linux-gnu-gcc deb`.
+The X11 headers are needed only at build time. The X libraries are loaded when tiles mode starts, so the console version runs without them. To cross-build on x86-64: `sudo apt install gcc-aarch64-linux-gnu libx11-dev libxext-dev libxtst-dev`, copy `/usr/include/X11` into a separate folder, then `make CC=aarch64-linux-gnu-gcc XINC="-isystem <that folder>" deb`.
 
-For testing without a device, `CZ_HEADLESS=1` skips the framebuffer, and `CZ_SCRIPT` drives the app, for example `CZ_SCRIPT="key enter; wait 5000; key zoom; snap /tmp/a.ppm; quit"`. `CZ_CRAWL` points at a different Crawl binary or wrapper script.
+For testing without a device, `CZ_HEADLESS=1` skips the framebuffer, and `CZ_SCRIPT` drives the app, for example `CZ_SCRIPT="key enter; wait 5000; key zoom; snap /tmp/a.ppm; quit"`. `CZ_CRAWL` points at a different Crawl binary or wrapper script, and `CZ_AUTOSTART=tiles` starts tiles mode straight away.
 
 ## Licensing
 
 - **This app** (everything in this repository) is MIT. It includes [libvterm](https://www.leonerd.org.uk/code/libvterm/) (MIT) and glyphs from the X11 misc-fixed fonts (public domain). See `LICENSE` and `packaging/copyright`.
-- **Dungeon Crawl Stone Soup** is © 1997–2025 Linley Henzell, the dev team and contributors, under the GNU GPL version 2 or later. It is **not** included in this package. Debian distributes it as the `crawl` package, which also carries its source and notices. This app starts it as a separate program in a pseudo-terminal and does not modify it.
+- **Dungeon Crawl Stone Soup** is © 1997–2025 Linley Henzell, the dev team and contributors, under the GNU GPL version 2 or later. Its tile art is mostly CC0, and Debian distributes the rest with the game. Neither the game nor the art is included in this package. Debian distributes it as the `crawl` package, which also carries its source and notices. This app starts it as a separate program in a pseudo-terminal and does not modify it.
 - This is an unofficial port. It is not affiliated with or endorsed by the Crawl development team.

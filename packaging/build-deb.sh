@@ -29,6 +29,7 @@ Architecture: $ARCH
 Maintainer: $MAINTAINER
 Installed-Size: $SIZE
 Depends: libc6 (>= 2.34), crawl
+Recommends: crawl-tiles, xvfb, libxtst6, libxext6, libx11-6
 Section: games
 Priority: optional
 Homepage: https://github.com/T0-M/crawl-cz
@@ -37,7 +38,9 @@ Description: Dungeon Crawl Stone Soup for the M5Stack CardputerZero
  and keyboard. It runs the distribution's console Crawl package (crawl) in
  a true 80x24 terminal. A Fit view shows the whole screen with a 4x7 pixel
  font; Medium, Large and Extra large views enlarge the map and rearrange the
- stats and messages around it. Not affiliated with the Crawl dev team.
+ stats and messages around it. An optional tiles mode runs crawl-tiles in a
+ virtual display and shows the graphical version, with the same zoom views.
+ Not affiliated with the Crawl dev team.
 CTRL
 
 dpkg-deb --root-owner-group --build "$STAGE" "$OUT"
