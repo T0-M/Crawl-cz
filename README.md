@@ -39,9 +39,11 @@ crawl-tiles won't open a window as small as 320×170, so the app runs it in a pr
 | View | Map tiles | Shows |
 |---|---|---|
 | Fit | 8 px | the whole crawl-tiles window at 1/4 size |
-| Medium | 13 px | your whole line of sight, stats stacked on the right, 2 message lines |
-| Large | 19 px | about 17×9 squares, HP/MP, 2 message lines |
-| Extra large | 32 px (the original art) | about 10×5 squares, HP/MP, 1 message line |
+| Medium | 13 px | your whole line of sight, stats stacked on the right, 3 message lines |
+| Large | 19 px | about 17×9 squares, HP/MP, 3 message lines |
+| Extra large | 32 px (the original art) | about 10×5 squares, HP/MP, 2 message lines |
+
+In the zoomed views, messages are read from Crawl's message area one character at a time. Lines that Crawl wrapped are joined and re-wrapped to the screen width, so each message reads as normal text. For older messages, press Ctrl+P (Crawl's message log).
 
 Menus and pop-ups (inventory, character creation, help) are zoomed on their own. If one is taller than the screen, Fn+K / Fn+L scroll it. Keys work as they do in the console version. Saves are shared, so you can start a game in one mode and continue it in the other.
 

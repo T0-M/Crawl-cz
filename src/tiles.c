@@ -238,12 +238,14 @@ int tiles_start(char *err, int errlen)
         snprintf(sz[1], 48, "tile_window_height=%d", VH);
         static const char *fonts[] = {"crt", "stat", "msg", "tip", "lbl"};
         for (int i = 0; i < 5; i++) snprintf(sz[2 + i], 48, "tile_font_%s_size=%d", fonts[i], FONT_PT);
-        char *argv[40];
+        char *argv[48];
         int a = 0;
         argv[a++] = TILES_BIN;
         const char *opts[] = {"tile_full_screen=false", sz[0], sz[1], "tile_window_ratio=0",
                               sz[2], sz[3], sz[4], sz[5], sz[6], "msg_min_height=5",
-                              "tile_map_pixels=3", "game_scale=1"};
+                              "tile_map_pixels=3", "game_scale=1",
+                              /* opaque black message overlay, so its text can be read cell by cell */
+                              "tile_overlay_col=#000000", "tile_overlay_alpha_percent=100"};
         for (size_t i = 0; i < sizeof opts / sizeof opts[0]; i++) {
             argv[a++] = "-extra-opt-last";
             argv[a++] = (char *)opts[i];
@@ -451,27 +453,100 @@ static int draw_band(fb_t *fb, int x0, int x1, int line, int dx, int dy, int max
     return 10;
 }
 
-static int msg_has_text(const tlayout_t *L, int line)
+/* ---- messages ----
+ * The message overlay uses a monospaced font (VeraMono 26 pt): 16x32 px
+ * cells on a black background, column 0 holding the turn marker '_'.
+ * Its lines are rebuilt as cell lists, lines Crawl wrapped are joined, and
+ * the result is re-wrapped to the width of the screen area, so messages
+ * are read as text at 5x10 px per character. */
+#define CELL_W 16
+#define MAX_CELLS 256
+typedef struct { short row, col; } cref_t;
+typedef struct { short n; cref_t c[MAX_CELLS]; } mline_t;
+
+static int cell_ink(int row, int col)
 {
-    int n = 0;
-    for (int y = line * LINE + 4; y < (line + 1) * LINE - 4; y += 2)
-        for (int x = 4; x < L->mapw; x += 2) {
+    for (int y = row * LINE + 3; y < (row + 1) * LINE - 2; y += 1)
+        for (int x = col * CELL_W + 1; x < (col + 1) * CELL_W - 1; x += 1) {
             uint32_t p = px(x, y);
-            if (((p >> 16) & 255) > 170 || ((p >> 8) & 255) > 170 || (p & 255) > 200) n++;
+            if (((p >> 16) & 255) > 90 || ((p >> 8) & 255) > 90 || (p & 255) > 110) return 1;
         }
-    return n > 12;
+    return 0;
 }
 
-/* newest message lines at the bottom of the box (dx, dy+dh) */
+/* a message row: mostly pure black (the opaque overlay) with some text */
+static int msg_row_len(const tlayout_t *L, int row)
+{
+    int black = 0, total = 0;
+    for (int y = row * LINE + 1; y < (row + 1) * LINE; y += 3)
+        for (int x = 0; x < L->mapw; x += 3, total++) if (px(x, y) == 0) black++;
+    if (black * 100 < total * 80) return -1;          /* map tiles, not the overlay */
+    int cells = L->mapw / CELL_W, len = 0;
+    for (int c = 0; c < cells; c++) if (cell_ink(row, c)) len = c + 1;
+    return len;
+}
+
+/* Fill out[] with up to max display lines of at most width cells, newest last. */
+static int message_lines(const tlayout_t *L, int width, mline_t *out, int max)
+{
+    static mline_t logical[8];
+    int nl = 0, cells = L->mapw / CELL_W, prev_len = 0;
+    for (int r = 0; r < 8; r++) {
+        int len = msg_row_len(L, r);
+        if (len < 0) break;
+        if (len == 0) { prev_len = 0; continue; }
+        int cont = nl > 0 && prev_len >= cells - 4 && !cell_ink(r, 0);
+        mline_t *m = cont ? &logical[nl - 1] : &logical[nl++];
+        if (!cont) m->n = 0;
+        int c0 = cont ? 1 : 0;
+        if (cont && m->n < MAX_CELLS) m->c[m->n++] = (cref_t){-1, -1};   /* space */
+        for (int c = c0; c < len && m->n < MAX_CELLS; c++) m->c[m->n++] = (cref_t){(short)r, (short)c};
+        prev_len = len;
+    }
+    static mline_t disp[32];
+    int nd = 0;
+    for (int i = 0; i < nl; i++) {
+        mline_t *m = &logical[i];
+        int pos = 0, first = 1;
+        while (pos < m->n && nd < 32) {
+            int ind = first ? 0 : 2, w = width - ind, len = m->n - pos;
+            if (len > w) {
+                len = w;
+                for (int j = w; j > w / 2; j--) {
+                    cref_t c = m->c[pos + j];
+                    if (c.row < 0 || !cell_ink(c.row, c.col)) { len = j; break; }
+                }
+            }
+            mline_t *d = &disp[nd++];
+            d->n = 0;
+            for (int j = 0; j < ind; j++) d->c[d->n++] = (cref_t){-1, -1};
+            for (int j = 0; j < len; j++) d->c[d->n++] = m->c[pos + j];
+            pos += len;
+            while (pos < m->n && (m->c[pos].row < 0 || !cell_ink(m->c[pos].row, m->c[pos].col))) pos++;
+            first = 0;
+        }
+    }
+    int from = nd > max ? nd - max : 0;
+    for (int i = from; i < nd; i++) out[i - from] = disp[i];
+    return nd - from;
+}
+
+/* newest messages, bottom-aligned at `bottom`, in a box (dx, w) */
 static void draw_messages(fb_t *fb, const tlayout_t *L, int n, int dx, int bottom, int w)
 {
-    int lines[8], k = 0;
-    for (int r = 0; r < L->nmsg; r++) if (msg_has_text(L, r)) lines[k++] = r;
-    int from = k > n ? k - n : 0;
-    int y = bottom - (k - from) * 10;
-    if (k - from > 0) fb_rect(fb, dx, y - 1, w, (k - from) * 10 + 1, 0x14161c);
-    for (int i = from; i < k; i++, y += 10)
-        blit(fb, 0, lines[i] * LINE, S_TEXT, dx + 1, y, w - 1, 10, 0, 0, L->mapw, VH);
+    static mline_t ml[8];
+    if (n > 8) n = 8;
+    int k = message_lines(L, (w - 2) / 5, ml, n);
+    if (!k) return;
+    int y = bottom - k * 10;
+    fb_rect(fb, dx, y - 2, w, k * 10 + 2, 0x000000);
+    fb_rect(fb, dx, y - 2, w, 1, 0x262a36);
+    for (int i = 0; i < k; i++, y += 10)
+        for (int j = 0; j < ml[i].n; j++) {
+            cref_t c = ml[i].c[j];
+            if (c.row < 0) continue;
+            blit(fb, c.col * CELL_W, c.row * LINE, S_TEXT, dx + 1 + j * 5, y, 5, 10, 0, 0, L->mapw, VH);
+        }
 }
 
 static void map_view(fb_t *fb, const tlayout_t *L, double s, int dx, int dw)
@@ -563,10 +638,10 @@ void tiles_render(fb_t *fb, int view)
         static const int left[] = {0, 2, 3, 4, 5, 6, 7, 9}, right[] = {4, 5, 6, 7, 8};
         fb_rect(fb, mw, 0, 1, SCREEN_H, 0x262a36);
         stats_box(fb, &L, mw + 1, 0, SCREEN_W - mw - 1, 8, left, 5, right);
-        draw_messages(fb, &L, 2, 0, SCREEN_H, mw);
+        draw_messages(fb, &L, 3, 0, SCREEN_H, SCREEN_W);
     } else {
         map_view(fb, &L, view == TV_LARGE ? 0.6 : 1.0, 0, SCREEN_W);
         stats_box(fb, &L, SCREEN_W - 96, 0, 96, 2, hpmp, 0, NULL);
-        draw_messages(fb, &L, view == TV_LARGE ? 2 : 1, 0, SCREEN_H, SCREEN_W);
+        draw_messages(fb, &L, view == TV_LARGE ? 3 : 2, 0, SCREEN_H, SCREEN_W);
     }
 }

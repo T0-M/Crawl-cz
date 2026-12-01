@@ -1,6 +1,6 @@
 {
   "package_name": "crawl-cz",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "app_name": "Crawl",
   "bin_name": "crawl-cz",
   "description": "Dungeon Crawl Stone Soup for the CardputerZero (unofficial front end)",
