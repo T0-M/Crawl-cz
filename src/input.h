@@ -16,7 +16,7 @@ typedef struct {
     int type;
     uint32_t ch;
     int mods;
-    int pressed;  /* 1 = press/repeat, 0 = release (only reported for K_ESC) */
+    int pressed;  /* 1 = press/repeat, 0 = release (only reported for K_ESC and K_TAB) */
     int repeat;
 } key_event_t;
 

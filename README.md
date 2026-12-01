@@ -18,7 +18,7 @@ There are two ways to play, both from the app's menu:
 - **Play Crawl** runs the console version described below. It's fast and starts instantly.
 - **Play with tiles** runs Debian's graphical `crawl-tiles` in a hidden virtual display and shows it on the Cardputer. See [Tiles mode](#tiles-mode).
 
-Press **Fn+Tab** to cycle through the views. Plain Tab is Crawl's auto-fight. Full-screen menus and text, such as the inventory, character creation, help and the death screen, are shown on their own in the current zoom font, with long lines word-wrapped. If a menu is still too tall, **Fn+K / Fn+L** scroll it, and a bar on the right shows where you are.
+**Hold Tab** (about half a second) to cycle through the views. A quick tap of Tab is still Crawl's auto-fight, and Fn+Tab also zooms. Full-screen menus and text, such as the inventory, character creation, help and the death screen, are shown on their own in the current zoom font, with long lines word-wrapped. If a menu is still too tall, **Fn+K / Fn+L** scroll it, and a bar on the right shows where you are.
 
 ## Screenshots
 
@@ -54,14 +54,16 @@ Tiles mode needs `crawl-tiles` and `xvfb`, which the Store installs as recommend
 | Fn + F / Z / X / C | arrows ↑ ← ↓ →: move (sent as real arrow keys) |
 | `y u b n` | move diagonally (`h j k l` work too) |
 | Shift + arrow | run (`K H J L`) |
-| Tab | auto-fight the nearest monster |
+| Tab (tap) | auto-fight the nearest monster |
 | `o` | auto-explore |
-| Fn + Tab | zoom: Fit / Medium / Large / Extra large |
+| Hold Tab, or Fn + Tab | zoom: Fit / Medium / Large / Extra large |
 | Fn + K / L / N / M | Page Up / Page Down / Home / End. In a zoomed menu that doesn't fit, Fn + K / L scroll it |
 | Hold Esc (1.2 s) | pause menu: resume, zoom, save and exit |
 | Ctrl + key | control characters, e.g. `Ctrl+F` (find) |
 | Alt + key | Meta (sent as an Esc prefix) |
 | Sym + key | the symbols printed on the keys |
+
+To see exactly what your keyboard sends, start the app with `CZ_KEYLOG=/tmp/keys.txt crawl-cz`. Every raw key code is written to that file.
 
 On the main menu, **F / X** move the selection without Fn. Z and C work too. Crawl's own help is on `?`.
 

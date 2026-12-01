@@ -151,9 +151,21 @@ int input_read(input_t *in, int idx, key_event_t *out, int n)
     ssize_t r = read(in->fds[idx], ev, sizeof ev);
     if (r <= 0) return 0;
     int m = (int)(r / sizeof ev[0]);
+    static FILE *keylog;
+    static int keylog_init;
+    if (!keylog_init) {
+        keylog_init = 1;
+        const char *p = getenv("CZ_KEYLOG");     /* raw key codes, for diagnosing keyboards */
+        if (p && *p) keylog = fopen(p, "a");
+    }
     for (int i = 0; i < m && count < n; i++) {
         if (ev[i].type != EV_KEY) continue;
         int code = ev[i].code, val = ev[i].value; /* 0 up, 1 down, 2 repeat */
+        if (keylog) {
+            fprintf(keylog, "dev %d code %d value %d fn %d shift %d ctrl %d alt %d\n",
+                    idx, code, val, in->fn, in->shift, in->ctrl, in->alt);
+            fflush(keylog);
+        }
         int down = val != 0;
         switch (code) {
         case KEY_LEFTSHIFT: case KEY_RIGHTSHIFT: in->shift = down; continue;
@@ -167,8 +179,8 @@ int input_read(input_t *in, int idx, key_event_t *out, int n)
                  (in->alt ? MOD_ALT : 0) | (in->fn ? MOD_FN : 0);
         k.pressed = down;
         k.repeat = val == 2;
-        if (code == KEY_ESC) {           /* report release too, for hold detection */
-            k.type = K_ESC;
+        if (code == KEY_ESC || code == KEY_TAB) {   /* report release too, for hold detection */
+            k.type = code == KEY_ESC ? K_ESC : K_TAB;
             out[count++] = k;
             continue;
         }

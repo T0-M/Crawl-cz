@@ -45,6 +45,7 @@
 #define TERM_ROWS 24
 #define CRAWL_BIN "/usr/games/crawl"
 #define ESC_HOLD_MS 1200
+#define TAB_HOLD_MS 450
 
 /* ---------- colours ---------- */
 #define C_BG      0x000000
@@ -83,6 +84,8 @@ static int g_overlay_sel;
 static char g_toast[64];
 static long g_toast_until;
 static long g_esc_down_at = -1;
+static long g_tab_down_at = -1;        /* plain Tab held: zoom after TAB_HOLD_MS */
+static int g_tab_hold_fired;
 static int g_esc_hold_fired;
 static char g_status_msg[96];
 static int g_ended;                    /* session over, waiting for a key */
@@ -353,7 +356,7 @@ static void launch_crawl(void)
         return;
     }
     char *argv[] = {(char *)bin, NULL};
-    if (start_session(argv) == 0) toast("Fn+Tab: zoom   hold Esc: menu");
+    if (start_session(argv) == 0) toast("Hold Tab: zoom   hold Esc: menu");
 }
 
 static void launch_tiles(void)
@@ -368,7 +371,7 @@ static void launch_tiles(void)
     g_ended = 0;
     g_screen = S_TERM;
     g_dirty = 1;
-    toast("Fn+Tab: zoom   hold Esc: menu");
+    toast("Hold Tab: zoom   hold Esc: menu");
 }
 
 /* ---------- key -> terminal bytes ---------- */
@@ -801,7 +804,7 @@ static const char *help_lines[] = {
     "Fn+F/Z/X/C   arrows: move    y u b n  diagonals",
     "Shift+arrow  run (H J K L)   Tab  auto-fight",
     "o  auto-explore   .  wait   ?  Crawl's help",
-    "Fn+Tab       zoom: Fit / Medium / Large / XL",
+    "Hold Tab     zoom: Fit / Medium / Large / XL",
     "Fn+K / Fn+L  page up/down (scroll long menus)",
     "Hold Esc     pause menu (zoom, save and exit)",
     "Ctrl/Alt+key control keys / Meta",
@@ -900,6 +903,8 @@ static void menu_activate(int id)
 static void handle_key(const key_event_t *k)
 {
     g_dirty = 1;
+    /* Tab releases only matter while playing (hold Tab = zoom) */
+    if (k->type == K_TAB && !k->pressed && g_screen != S_TERM) return;
     if (k->type == K_ESC) {
         if (!k->pressed) { g_esc_down_at = -1; if (g_esc_hold_fired) { g_esc_hold_fired = 0; return; } return; }
         if (!k->repeat) { g_esc_down_at = now_ms(); g_esc_hold_fired = 0; }
@@ -934,8 +939,23 @@ static void handle_key(const key_event_t *k)
             if (k->pressed && !k->repeat) { g_ended = 0; g_screen = S_MENU; g_esc_down_at = -1; }
             break;
         }
-        /* Tab is Crawl's auto-fight, so zoom is Fn+Tab */
-        if (k->type == K_TAB && (k->mods & MOD_FN)) { cycle_view(); break; }
+        /* Tab is Crawl's auto-fight, so zoom is Fn+Tab, or holding Tab:
+         * a quick tap is sent to Crawl when it's released. */
+        if (k->type == K_TAB && (k->mods & MOD_FN)) { if (k->pressed && !k->repeat) cycle_view(); break; }
+        if (k->type == K_TAB && !(k->mods & (MOD_CTRL | MOD_ALT))) {
+            if (k->pressed) {
+                if (!k->repeat && g_tab_down_at < 0) { g_tab_down_at = now_ms(); g_tab_hold_fired = 0; }
+                break;
+            }
+            int fired = g_tab_hold_fired;
+            g_tab_down_at = -1;
+            g_tab_hold_fired = 0;
+            if (fired) break;
+            key_event_t t = *k;
+            t.pressed = 1;
+            if (g_tiles) tiles_key(&t); else send_key_to_term(&t);
+            break;
+        }
         if (k->type == K_ESC && k->repeat) break;   /* held Esc: wait for the hold timer */
         if (g_tiles) {
             if ((k->type == K_PGUP || k->type == K_PGDN) && g_view != V_FIT &&
@@ -958,7 +978,7 @@ static void handle_key(const key_event_t *k)
         else if (k->type == K_DOWN || k->type == K_RIGHT ||
                  (k->type == K_CHAR && (k->ch == 'j' || k->ch == 'x' || k->ch == 'c')))
             g_overlay_sel = (g_overlay_sel + 1) % O_COUNT;
-        else if (k->type == K_TAB && (k->mods & MOD_FN)) cycle_view();
+        else if (k->type == K_TAB && k->pressed && !k->repeat) cycle_view();
         else if (k->type == K_ESC && !k->repeat) g_screen = S_TERM;
         else if (k->type == K_ENTER || (k->type == K_CHAR && k->ch == ' ')) {
             if (g_overlay_sel == O_RESUME) g_screen = S_TERM;
@@ -967,6 +987,14 @@ static void handle_key(const key_event_t *k)
         }
         break;
     }
+}
+
+static void check_tab_hold(void)
+{
+    if (g_tab_down_at < 0 || g_tab_hold_fired || g_screen != S_TERM) return;
+    if (now_ms() - g_tab_down_at < TAB_HOLD_MS) return;
+    g_tab_hold_fired = 1;
+    cycle_view();
 }
 
 static void check_esc_hold(void)
@@ -999,6 +1027,8 @@ static key_event_t key_named(const char *s)
     else if (!strcmp(s, "pgdn")) k.type = K_PGDN;
     else if (!strcmp(s, "holdesc")) k.type = -1;
     else if (!strcmp(s, "zoom")) { k.type = K_TAB; k.mods = MOD_FN; }
+    else if (!strcmp(s, "tabdown")) { k.type = K_TAB; }
+    else if (!strcmp(s, "tabup")) { k.type = K_TAB; k.pressed = 0; }
     return k;
 }
 
@@ -1033,7 +1063,10 @@ static void script_step(void)
     else if (!strncmp(cmd, "key ", 4)) {
         key_event_t k = key_named(cmd + 4);
         if (k.type == -1) { g_screen = g_screen == S_TERM ? S_OVERLAY : g_screen; g_overlay_sel = 0; g_dirty = 1; }
-        else if (k.type) handle_key(&k);
+        else if (k.type) {
+            handle_key(&k);
+            if (!strcmp(cmd + 4, "tab")) { k.pressed = 0; handle_key(&k); }
+        }
     } else if (!strncmp(cmd, "type ", 5)) {
         for (const char *p = cmd + 5; *p; p++) {
             key_event_t k = {.type = K_CHAR, .pressed = 1, .ch = (unsigned char)*p};
@@ -1045,7 +1078,7 @@ static void script_step(void)
                 else k.ch = (unsigned char)*p;
             }
             handle_key(&k);
-            if (k.type == K_ESC) { k.pressed = 0; handle_key(&k); }
+            if (k.type == K_ESC || k.type == K_TAB) { k.pressed = 0; handle_key(&k); }
         }
     }
 }
@@ -1107,7 +1140,7 @@ int main(int argc, char **argv)
         for (int i = 0; i < g_in.nfds; i++) pfd[n++] = (struct pollfd){.fd = g_in.fds[i], .events = POLLIN};
         if (g_pty >= 0) { pty_idx = n; pfd[n++] = (struct pollfd){.fd = g_pty, .events = POLLIN}; }
         if (g_tiles && tiles_fd() >= 0) pfd[n++] = (struct pollfd){.fd = tiles_fd(), .events = POLLIN};
-        int timeout = g_tiles ? 35 : (g_esc_down_at >= 0 || g_toast_until > now_ms() || g_script_pos) ? 30 : 250;
+        int timeout = g_tiles ? 35 : (g_esc_down_at >= 0 || g_tab_down_at >= 0 || g_toast_until > now_ms() || g_script_pos) ? 30 : 250;
         if (poll(pfd, (nfds_t)n, timeout) < 0 && errno != EINTR) break;
 
         for (int i = 0; i < g_in.nfds; i++) {
@@ -1128,6 +1161,7 @@ int main(int argc, char **argv)
             }
         }
         check_esc_hold();
+        check_tab_hold();
         script_step();
         if (g_toast[0] && g_toast_until && now_ms() >= g_toast_until) { g_toast[0] = 0; g_toast_until = 0; g_dirty = 1; }
 
