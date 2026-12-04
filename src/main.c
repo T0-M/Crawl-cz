@@ -589,51 +589,61 @@ static void render_game_medium(const layout_t *L)
 }
 
 /* Large: map at 6x10 (fills the height), a squeezed stats panel and the
- * newest messages, word-wrapped, in the column to the right. */
+ * newest messages, word-wrapped, in the column to the right, in 5x8 text. */
 static void render_game_large(const layout_t *L)
 {
-    const int cw = 6, chh = 10;
+    const int cw = 6, chh = 10, tw = 5, th = 9;
     int map_rows = L->map_h * chh <= SCREEN_H ? L->map_h : SCREEN_H / chh;
     int r0 = (L->map_h - map_rows) / 2;
     draw_map(L, &font_large, cw, chh, 0, (SCREEN_H - map_rows * chh) / 2, r0, map_rows);
-    int px = L->map_w * cw + 3, pcols = (SCREEN_W - px) / 4;
-    const int total = SCREEN_H / 7, min_msg = 5;
+    int px = L->map_w * cw + 3, pcols = (SCREEN_W - px) / tw;
+    const int total = SCREEN_H / th, min_msg = 5;
     fb_rect(&g_fb, px - 2, 0, 1, SCREEN_H, C_RULE);
-    static pline_t hud[TERM_ROWS * 2], msg[TERM_ROWS * 3];
+    static pline_t hud[TERM_ROWS * 3], msg[TERM_ROWS * 3];
     int nh = 0;
     for (int r = L->hud_top; r < L->map_h && nh < total - min_msg; r++)
         nh += panel_row(r, L->hud_x, TERM_COLS, pcols, 1, hud + nh, total - min_msg - nh);
     int nm = message_lines(L, pcols, msg, total - nh);
     int y = 0;
-    for (int i = 0; i < nh; i++, y += 7) draw_pline(&font_small, 4, 7, px, y, &hud[i]);
-    int my = SCREEN_H - nm * 7;
+    for (int i = 0; i < nh; i++, y += th) draw_pline(&font_medium, tw, th, px, y, &hud[i]);
+    int my = SCREEN_H - nm * th;
     if (nm) fb_rect(&g_fb, px, my - 2, SCREEN_W - px, 1, C_RULE);
-    for (int i = 0; i < nm; i++, my += 7) draw_pline(&font_small, 4, 7, px, my, &msg[i]);
+    for (int i = 0; i < nm; i++, my += th) draw_pline(&font_medium, tw, th, px, my, &msg[i]);
 }
 
-/* Extra large: 12 map rows around the player at 8x13, key stats down the
- * right edge, and the two newest message lines along the bottom. */
+/* Extra large: the map at 8x13 around the player (11x29), key stats down
+ * the right edge and the two newest message lines along the bottom, all
+ * text in the 6x10 font. */
+#define XL_TW 6
+#define XL_TH 10
 static void draw_stat(int x, int *y, const char *label, int r, int c, int maxw)
 {
-    int w = draw_text(&font_small, x, *y, label, C_DIM, C_BG);
+    int w = draw_text(&font_large, x, *y, label, C_DIM, C_BG);
     int n = 0;
     while (c < TERM_COLS && cell_ch(r, c) == ' ') c++;
     for (; c < TERM_COLS && cell_ch(r, c) != ' ' && n < maxw - (int)strlen(label); c++, n++)
-        render_term_cell(&font_small, 4, 7, w + n * 4, *y, r, c);
-    *y += 7;
+        render_term_cell(&font_large, XL_TW, XL_TH, w + n * XL_TW, *y, r, c);
+    *y += XL_TH;
 }
 
 static void render_game_xl(const layout_t *L)
 {
-    const int cw = 8, chh = 13, msg_n = 2;
-    int map_rows = (SCREEN_H - msg_n * 7 - 1) / chh;
-    int pr = L->map_h / 2;                  /* Crawl keeps the player centred */
-    if (g_cursor.row < L->map_h && g_cursor.col < L->map_w) pr = g_cursor.row; /* targeting */
-    int r0 = pr - map_rows / 2;
-    if (r0 < 0) r0 = 0;
+    const int cw = 8, chh = 13, msg_n = 2, pcols = 13;
+    const int pw = pcols * XL_TW + 3;                 /* stats panel width */
+    int map_rows = (SCREEN_H - msg_n * XL_TH - 2) / chh;
+    int map_cols = (SCREEN_W - pw) / cw;
+    if (map_cols > L->map_w) map_cols = L->map_w;
+    int pr = L->map_h / 2, pc = L->map_w / 2;        /* Crawl keeps the player centred */
+    if (g_cursor.row < L->map_h && g_cursor.col < L->map_w) { pr = g_cursor.row; pc = g_cursor.col; } /* targeting */
+    int r0 = pr - map_rows / 2, c0 = pc - map_cols / 2;
     if (r0 > L->map_h - map_rows) r0 = L->map_h - map_rows;
-    draw_map(L, &font_xl, cw, chh, 0, 0, r0, map_rows);
-    int px = L->map_w * cw + 3, pcols = (SCREEN_W - px) / 4;
+    if (r0 < 0) r0 = 0;
+    if (c0 > L->map_w - map_cols) c0 = L->map_w - map_cols;
+    if (c0 < 0) c0 = 0;
+    for (int r = 0; r < map_rows; r++)
+        for (int c = 0; c < map_cols; c++)
+            render_term_cell(&font_xl, cw, chh, c * cw, r * chh, r0 + r, c0 + c);
+    int px = map_cols * cw + 3;
     int map_bottom = map_rows * chh;
     fb_rect(&g_fb, px - 2, 0, 1, map_bottom, C_RULE);
     static const struct { const char *find, *label; } stats[] = {
@@ -643,7 +653,7 @@ static void render_game_xl(const layout_t *L)
     };
     int y = 1;
     int last_stat_row = L->hud_top;
-    for (size_t i = 0; i < sizeof stats / sizeof stats[0]; i++)
+    for (size_t i = 0; i < sizeof stats / sizeof stats[0] && y + XL_TH <= map_bottom; i++)
         for (int r = L->hud_top; r < L->map_h; r++) {
             int found = 0;
             for (int c = L->hud_x; c < TERM_COLS - 3; c++)
@@ -659,14 +669,14 @@ static void render_game_xl(const layout_t *L)
     static pline_t pl[TERM_ROWS * 3];
     int r = last_stat_row + 1;          /* skip the weapon / quiver lines */
     while (r < L->map_h && panel_row(r, L->hud_x, TERM_COLS, pcols, 1, pl, 1)) r++;
-    for (; r < L->map_h && y + 7 <= map_bottom; r++) {
+    for (; r < L->map_h && y + XL_TH <= map_bottom; r++) {
         int got = panel_row(r, L->hud_x, TERM_COLS, pcols, 1, pl, 1);
-        if (got) { draw_pline(&font_small, 4, 7, px, y, &pl[0]); y += 7; }
+        if (got) { draw_pline(&font_large, XL_TW, XL_TH, px, y, &pl[0]); y += XL_TH; }
     }
-    int got = message_lines(L, TERM_COLS, pl, msg_n);
+    int got = message_lines(L, SCREEN_W / XL_TW, pl, msg_n);
     fb_rect(&g_fb, 0, map_bottom, SCREEN_W, 1, C_RULE);
-    y = SCREEN_H - got * 7;
-    for (int i = 0; i < got; i++, y += 7) draw_pline(&font_small, 4, 7, 0, y, &pl[i]);
+    y = SCREEN_H - got * XL_TH;
+    for (int i = 0; i < got; i++, y += XL_TH) draw_pline(&font_large, XL_TW, XL_TH, 0, y, &pl[i]);
 }
 
 /* Full-screen text (menus, inventory, character creation, help, the death

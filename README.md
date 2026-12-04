@@ -10,8 +10,8 @@ It runs Debian's console Crawl package (`crawl`, `/usr/games/crawl`) in a real *
 |---|---|---|
 | Fit | 4×7 px | the whole 80×24 screen (320×168) |
 | Medium | 5×8 px, full 33×17 map | the full stats panel, with the 4 newest message lines below |
-| Large | 6×10 px, full map, fills the height | squeezed stats and the newest messages, word-wrapped |
-| Extra large | 8×13 px, 12 rows around you | HP, MP, AC, EV, SH, XL, stats, place and visible monsters, with 2 message lines below |
+| Large | 6×10 px, full map, fills the height | squeezed stats and the newest messages, word-wrapped, in 5×8 text |
+| Extra large | 8×13 px, 11×29 squares around you | HP, MP, AC, EV, SH, XL, stats, place and visible monsters, with 2 message lines below, all in 6×10 text |
 
 There are two ways to play, both from the app's menu:
 
