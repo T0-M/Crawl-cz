@@ -809,36 +809,114 @@ static void render_menu(void)
     }
 }
 
+/* Lines starting with '#' are section headings. Two-column rows are
+ * laid out as 31 + 31 characters so they fit the 64-column medium font. */
 static const char *help_lines[] = {
-    "KEYS WHILE PLAYING",
-    "Fn+F/Z/X/C   arrows: move    y u b n  diagonals",
-    "Shift+arrow  run (H J K L)   Tab  auto-fight",
-    "o  auto-explore   .  wait   ?  Crawl's help",
+    "#MOVING AND FIGHTING",
+    "Fn+F/Z/X/C   move up / left / down / right",
+    "y u b n      move diagonally (NW NE SW SE)",
+    "Shift+arrow  run until something happens",
+    "Tab (tap)    auto-fight the nearest monster",
+    "o            auto-explore the level",
+    ".            wait one turn",
+    "5            rest until healed",
+    "Move into a monster to attack it.",
+    "#THIS APP",
+    "Hold Esc     pause menu: zoom, this help, save",
     "Hold Tab     zoom: Fit / Medium / Large / XL",
-    "Fn+K / Fn+L  page up/down (scroll long menus)",
-    "Hold Esc     pause menu (zoom, save and exit)",
-    "Ctrl/Alt+key control keys / Meta",
-    "Sym + key    symbols printed on the keys",
-    "",
-    "Games save in ~/.crawl (shared by both modes).",
-    "Tiles: needs crawl-tiles + xvfb; slower start.",
-    "Crawl from Debian (GPL-2.0+). Unofficial port.",
-    "",
-    "Press any key to go back.",
+    "Fn+K / Fn+L  page up / down (long menus too)",
+    "Fn+N / Fn+M  Home / End",
+    "Esc (tap)    cancel, close Crawl's menus",
+    "Sym + key    the symbol printed on the key",
+    "Ctrl + key   control keys, e.g. Ctrl+P",
+    "Alt + key    Meta (Alt) keys",
+    "#ITEMS",
+    "g or ,  pick up                d  drop",
+    "i  inventory                   w  wield a weapon",
+    "W  wear armour                 T  take off armour",
+    "P  put on jewellery            R  remove jewellery",
+    "q  quaff a potion              r  read a scroll",
+    "f  fire / throw                Q  choose ammo",
+    "v  evoke a wand                V  inspect an item",
+    "#MAGIC AND GODS",
+    "z  cast a spell                I  list spells",
+    "M  memorise a spell            a  use an ability",
+    "p  pray at an altar            ^  your god, piety",
+    "#LOOKING AROUND",
+    "x  look around                 X  level map",
+    "G  travel to a place           <  >  use stairs",
+    "@  character status            %  character overview",
+    "m  skills                      A  mutations",
+    "Ctrl+F  find items             Ctrl+O  dungeon map",
+    "Ctrl+P  message log            ?  Crawl's own help",
+    "#SAVING",
+    "Ctrl+S  save and quit (or pause menu > Save and exit)",
+    "Games save in ~/.crawl, shared by text and tiles.",
+    "Ctrl+Q  quit for good: the character is lost!",
+    "#ABOUT",
+    "Tiles mode needs crawl-tiles and xvfb; slower start.",
+    "Dungeon Crawl Stone Soup from Debian (GPL-2.0+).",
+    "This launcher is an unofficial port (MIT).",
 };
+#define HELP_N ((int)(sizeof help_lines / sizeof help_lines[0]))
+#define HELP_TOP 13
+#define HELP_PITCH 10
+#define HELP_ROWS 14
+static int g_help_scroll;
+static screen_t g_help_back = S_MENU;
+
+static void open_help(screen_t back)
+{
+    g_help_back = back;
+    g_help_scroll = 0;
+    g_screen = S_HELP;
+}
+
+static void help_scroll_by(int d)
+{
+    int max = HELP_N - HELP_ROWS;
+    if (max < 0) max = 0;
+    g_help_scroll += d;
+    if (g_help_scroll > max) g_help_scroll = max;
+    if (g_help_scroll < 0) g_help_scroll = 0;
+}
 
 static void render_help(void)
 {
     fb_clear(&g_fb, C_BG);
     const font_t *f = &font_medium;
-    int n = (int)(sizeof help_lines / sizeof help_lines[0]);
-    int y = 4;
-    for (int i = 0; i < n; i++, y += f->h + 2)
-        draw_text(f, 6, y, help_lines[i], i == 0 ? C_ACCENT : C_FG, C_BG);
+    fb_rect(&g_fb, 0, 0, SCREEN_W, 11, C_PANEL);
+    draw_text(f, 4, 2, "KEYS & HELP", C_ACCENT, C_PANEL);
+    char pos[40];
+    int last = g_help_scroll + HELP_ROWS < HELP_N ? g_help_scroll + HELP_ROWS : HELP_N;
+    snprintf(pos, sizeof pos, "%d-%d of %d", g_help_scroll + 1, last, HELP_N);
+    draw_text(&font_small, SCREEN_W - 4 - (int)strlen(pos) * font_small.w, 3, pos, C_DIM, C_PANEL);
+    for (int r = 0; r < HELP_ROWS; r++) {
+        int i = g_help_scroll + r;
+        if (i >= HELP_N) break;
+        int y = HELP_TOP + r * HELP_PITCH;
+        const char *l = help_lines[i];
+        if (l[0] == '#') {
+            draw_text(f, 4, y, l + 1, C_ACCENT, C_BG);
+            fb_rect(&g_fb, 4 + (int)strlen(l + 1) * f->w + 4, y + 4, SCREEN_W - 16 - (int)strlen(l + 1) * f->w, 1, C_PANEL);
+        } else {
+            draw_text(f, 8, y, l, C_FG, C_BG);
+        }
+    }
+    /* scroll bar */
+    if (HELP_N > HELP_ROWS) {
+        int th = HELP_ROWS * HELP_PITCH;
+        int bh = th * HELP_ROWS / HELP_N;
+        int by = HELP_TOP + (th - bh) * g_help_scroll / (HELP_N - HELP_ROWS);
+        fb_rect(&g_fb, SCREEN_W - 3, HELP_TOP, 2, th, C_PANEL);
+        fb_rect(&g_fb, SCREEN_W - 3, by, 2, bh, C_ACCENT);
+    }
+    draw_text_center(&font_small, SCREEN_H - 8,
+                     "F/X scroll   Fn+K/L or Space page   Esc/Enter back", C_DIM, C_BG);
 }
 
 static const char *view_names[V_COUNT] = {"Fit 80x24", "Medium", "Large", "Extra large"};
-enum { O_RESUME, O_ZOOM, O_SAVE, O_COUNT };
+enum { O_RESUME, O_ZOOM, O_HELP, O_SAVE, O_COUNT };
 
 static void render_overlay(void)
 {
@@ -853,7 +931,7 @@ static void render_overlay(void)
     draw_text(&font_medium, x + 8, y + 4, "Paused", C_ACCENT, C_PANEL);
     char zoom[48];
     snprintf(zoom, sizeof zoom, "Zoom: %s", view_names[g_view]);
-    const char *labels[O_COUNT] = {"Resume", zoom, "Save and exit"};
+    const char *labels[O_COUNT] = {"Resume", zoom, "Keys & help", "Save and exit"};
     int yy = y + 16;
     for (int i = 0; i < O_COUNT; i++, yy += f->h + 6) {
         int sel = i == g_overlay_sel;
@@ -904,7 +982,7 @@ static void menu_activate(int id)
     switch (id) {
     case M_PLAY: launch_crawl(); break;
     case M_TILES: launch_tiles(); break;
-    case M_HELP: g_screen = S_HELP; break;
+    case M_HELP: open_help(S_MENU); break;
     case M_QUIT: g_quit = 1; break;
     }
     g_dirty = 1;
@@ -942,7 +1020,21 @@ static void handle_key(const key_event_t *k)
         break;
     }
     case S_HELP:
-        if (!k->repeat) g_screen = S_MENU;
+        if (k->type == K_UP || (k->type == K_CHAR && (k->ch == 'k' || k->ch == 'f' || k->ch == 'w')))
+            help_scroll_by(-1);
+        else if (k->type == K_DOWN || (k->type == K_CHAR && (k->ch == 'j' || k->ch == 'x' || k->ch == 's')))
+            help_scroll_by(1);
+        else if (k->type == K_PGUP || k->type == K_LEFT || (k->type == K_CHAR && (k->ch == 'z' || k->ch == 'b')))
+            help_scroll_by(-(HELP_ROWS - 1));
+        else if (k->type == K_PGDN || k->type == K_RIGHT || (k->type == K_CHAR && (k->ch == ' ' || k->ch == 'c')))
+            help_scroll_by(HELP_ROWS - 1);
+        else if (k->type == K_HOME) g_help_scroll = 0;
+        else if (k->type == K_END) help_scroll_by(HELP_N);
+        else if (!k->repeat && k->type != K_TAB) {
+            /* back where we came from, unless the game ended meanwhile */
+            int live = g_child >= 0 || g_tiles;
+            g_screen = g_help_back == S_OVERLAY && live && !g_ended ? S_OVERLAY : S_MENU;
+        }
         break;
     case S_TERM:
         if (g_ended) {
@@ -993,6 +1085,7 @@ static void handle_key(const key_event_t *k)
         else if (k->type == K_ENTER || (k->type == K_CHAR && k->ch == ' ')) {
             if (g_overlay_sel == O_RESUME) g_screen = S_TERM;
             else if (g_overlay_sel == O_ZOOM) cycle_view();
+            else if (g_overlay_sel == O_HELP) open_help(S_OVERLAY);
             else end_session(1);
         }
         break;

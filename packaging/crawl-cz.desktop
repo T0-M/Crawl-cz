@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Crawl
+Name=DCSS
 Comment=Dungeon Crawl Stone Soup on the CardputerZero (unofficial front end)
 Exec=/usr/bin/crawl-cz
 Icon=share/images/crawl-cz.png

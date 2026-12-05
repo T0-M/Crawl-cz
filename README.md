@@ -60,7 +60,7 @@ Tiles mode needs `crawl-tiles` and `xvfb`, which the Store installs as recommend
 | `o` | auto-explore |
 | Hold Tab, or Fn + Tab | zoom: Fit / Medium / Large / Extra large |
 | Fn + K / L / N / M | Page Up / Page Down / Home / End. In a zoomed menu that doesn't fit, Fn + K / L scroll it |
-| Hold Esc (1.2 s) | pause menu: resume, zoom, save and exit |
+| Hold Esc (1.2 s) | pause menu: resume, zoom, keys & help, save and exit |
 | Ctrl + key | control characters, e.g. `Ctrl+F` (find) |
 | Alt + key | Meta (sent as an Esc prefix) |
 | Sym + key | the symbols printed on the keys |
@@ -68,6 +68,10 @@ Tiles mode needs `crawl-tiles` and `xvfb`, which the Store installs as recommend
 To see exactly what your keyboard sends, start the app with `CZ_KEYLOG=/tmp/keys.txt crawl-cz`. Every raw key code is written to that file.
 
 On the main menu, **F / X** move the selection without Fn. Z and C work too. Crawl's own help is on `?`.
+
+**Keys & help** (on the main menu, and in the hold-Esc pause menu while playing) lists the app's keys and Crawl's most-used commands. F / X scroll it, Fn+K / L or Space page through it, and Esc or Enter goes back.
+
+The launcher shows the app as **DCSS**.
 
 The Sym layer is read from `/usr/share/keymaps/tca8418_keypad_m5stack_keymap.map`, the same file the launcher uses. A built-in copy is used if that file is missing.
 

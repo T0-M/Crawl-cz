@@ -15,7 +15,7 @@ These steps follow M5Stack's [CardputerZero-AppBuilder](https://github.com/m5sta
 
 | Requirement | Where | Status |
 |---|---|---|
-| arm64 `.deb` with a `.desktop` file | `make deb` → `build/crawl-cz_1.1.3_arm64.deb` | done |
+| arm64 `.deb` with a `.desktop` file | `make deb` → `build/crawl-cz_1.2.0_arm64.deb` | done |
 | No root services | none shipped | done |
 | Real `Maintainer` | `packaging/build-deb.sh` (`MAINTAINER=` to override) | done, set to your GitHub noreply address |
 | `store.summary` ≤ 80 chars | 63 chars | done |
@@ -24,7 +24,7 @@ These steps follow M5Stack's [CardputerZero-AppBuilder](https://github.com/m5sta
 | `store.icon`: square PNG, 128–512 px | `assets/icon-256.png` | done |
 | `store.license` (SPDX) | `MIT` (the app; Crawl comes from Debian under GPL-2.0+) | done |
 | `store.share_code`: 4 chars, unique | `DCSS` | check that it's free when you publish |
-| Store title unique | `Crawl` | check that it's free when you publish |
+| Store title unique | `DCSS` | check that it's free when you publish |
 | `store.permissions` | all false (Crawl plays offline) | done |
 | `store.locales` | zh-CN, ja | done |
 | `store.source_repo` | `https://github.com/T0-M/crawl-cz` | done |
@@ -40,10 +40,10 @@ These steps follow M5Stack's [CardputerZero-AppBuilder](https://github.com/m5sta
 
 1. **Test on the device.**
    ```sh
-   scp build/crawl-cz_1.1.3_arm64.deb pi@<device-ip>:/tmp/
-   ssh pi@<device-ip> "sudo apt install -y /tmp/crawl-cz_1.1.3_arm64.deb"
+   scp build/crawl-cz_1.2.0_arm64.deb pi@<device-ip>:/tmp/
+   ssh pi@<device-ip> "sudo apt install -y /tmp/crawl-cz_1.2.0_arm64.deb"
    ```
-   `apt` pulls in `crawl`. Crawl then shows up in the launcher. Check the arrows, Tab auto-fight, Fn+Tab zoom, hold Esc → Save and exit, and resuming the saved game.
+   `apt` pulls in `crawl`. It shows up in the launcher as DCSS. Check the arrows, Tab auto-fight, Fn+Tab zoom, hold Esc → Save and exit, and resuming the saved game.
 2. **Record a short video** of it running on the device for the first-release PR.
 3. **Get `czdev`:**
    ```sh
@@ -52,7 +52,7 @@ These steps follow M5Stack's [CardputerZero-AppBuilder](https://github.com/m5sta
    ```
 4. **Publish** from this repo's root:
    ```sh
-   ~/CardputerZero-AppBuilder/czdev publish --deb build/crawl-cz_1.1.3_arm64.deb
+   ~/CardputerZero-AppBuilder/czdev publish --deb build/crawl-cz_1.2.0_arm64.deb
    ```
 5. **Post the video** as a comment on the PR it opens. After a maintainer merges it, users can find the app by searching or with share code `DCSS`.
 
