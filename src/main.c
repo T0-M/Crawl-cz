@@ -62,7 +62,7 @@ static const uint32_t palette16[16] = {
 
 /* ---------- state ---------- */
 typedef enum { V_FIT, V_MEDIUM, V_LARGE, V_XL, V_COUNT } view_t;
-typedef enum { S_MENU, S_HELP, S_TERM, S_OVERLAY } screen_t;
+typedef enum { S_MENU, S_HELP, S_TERM, S_OVERLAY, S_INSTALL } screen_t;
 
 static fb_t g_fb;
 static input_t g_in;
@@ -347,14 +347,114 @@ static const char *crawl_bin(void)
     return b && *b ? b : CRAWL_BIN;
 }
 
+/* ---------- installing missing packages ----------
+ * If Crawl or the tiles packages are missing (e.g. the .deb was installed
+ * with dpkg -i, or without Recommends), offer to install them with apt-get.
+ * apt runs in the terminal view so its progress, and a sudo password prompt
+ * if one is needed, are visible. */
+enum { INST_NONE, INST_CRAWL, INST_TILES };
+static int g_install_what;        /* shown on the S_INSTALL screen */
+static int g_install_running;     /* the terminal session is the installer */
+static view_t g_install_saved_view;
+
+static const char *install_pkgs(int what)
+{
+    return what == INST_TILES ? "crawl crawl-tiles xvfb libx11-6 libxext6 libxtst6" : "crawl";
+}
+
+static void ask_install(int what)
+{
+    g_install_what = what;
+    g_status_msg[0] = 0;
+    g_screen = S_INSTALL;
+    g_dirty = 1;
+}
+
+static int start_session(char *const argv[]);
+
+static void run_install(void)
+{
+    static char script[1024];
+    snprintf(script, sizeof script,
+        "P='%s'\n"
+        "echo 'Installing: '\"$P\"; echo\n"
+        "if [ \"$(id -u)\" = 0 ]; then S=; else S=sudo; fi\n"
+        "$S apt-get update && $S env DEBIAN_FRONTEND=noninteractive apt-get install -y $P\n"
+        "rc=$?\n"
+        "echo\n"
+        "if [ $rc = 0 ]; then echo 'Done. Press any key.';\n"
+        "else echo \"Install failed (code $rc). Check Wi-Fi, or run in a terminal:\"; "
+        "echo \"  sudo apt install $P\"; fi\n",
+        install_pkgs(g_install_what));
+    char *argv[] = {"/bin/sh", "-c", script, NULL};
+    g_install_saved_view = g_view;
+    g_view = V_FIT;                 /* plain 80x24: apt isn't Crawl's layout */
+    if (start_session(argv) == 0) g_install_running = g_install_what;
+    else g_view = g_install_saved_view;
+}
+
+static void launch_tiles(void);
+static void launch_crawl_now(void);
+
+/* After the installer's terminal is dismissed: back to the menu, and start
+ * the game that was asked for if it is now installed. */
+static void install_finished(void)
+{
+    int what = g_install_running;
+    g_install_running = INST_NONE;
+    g_view = g_install_saved_view;
+    g_screen = S_MENU;
+    if (what == INST_TILES && !tiles_missing()) launch_tiles();
+    else if (what == INST_CRAWL && access(crawl_bin(), X_OK) == 0) launch_crawl_now();
+}
+
+static void render_install(void)
+{
+    fb_clear(&g_fb, C_BG);
+    const font_t *f = &font_medium;
+    int tiles = g_install_what == INST_TILES;
+    fb_rect(&g_fb, 0, 0, SCREEN_W, 11, C_PANEL);
+    draw_text(f, 4, 2, tiles ? "INSTALL TILES" : "INSTALL CRAWL", C_ACCENT, C_PANEL);
+    const char *l_tiles[] = {
+        "Tiles mode needs Debian's graphical Crawl",
+        "(crawl-tiles) and a virtual display (xvfb).",
+        "They aren't installed yet.",
+        "",
+        "Install them now with apt? This needs Wi-Fi",
+        "and downloads roughly 40-60 MB. It can take",
+        "a few minutes. If asked, type your password.",
+    };
+    const char *l_crawl[] = {
+        "Dungeon Crawl Stone Soup itself (Debian's",
+        "crawl package) isn't installed yet.",
+        "",
+        "Install it now with apt? This needs Wi-Fi",
+        "and downloads about 15-25 MB. If asked,",
+        "type your password.",
+    };
+    const char **l = tiles ? l_tiles : l_crawl;
+    int n = tiles ? (int)(sizeof l_tiles / sizeof *l_tiles) : (int)(sizeof l_crawl / sizeof *l_crawl);
+    for (int i = 0; i < n; i++) draw_text(f, 8, 18 + i * 11, l[i], C_FG, C_BG);
+    const char *opt = "Enter: install      Esc: back";
+    int w = (int)strlen(opt) * font_large.w + 16;
+    int x = (SCREEN_W - w) / 2, y = SCREEN_H - font_large.h - 18;
+    fb_rect(&g_fb, x, y - 3, w, font_large.h + 6, C_SEL);
+    draw_text(&font_large, x + 8, y, opt, 0xffffff, C_SEL);
+}
+
 static void launch_crawl(void)
 {
     const char *bin = crawl_bin();
     if (access(bin, X_OK) != 0) {
-        snprintf(g_status_msg, sizeof g_status_msg, "Crawl not found. Run: sudo apt install crawl");
-        g_dirty = 1;
+        ask_install(INST_CRAWL);
         return;
     }
+    launch_crawl_now();
+}
+
+static void launch_crawl_now(void)
+{
+    const char *bin = crawl_bin();
     char *argv[] = {(char *)bin, NULL};
     if (start_session(argv) == 0) toast("Hold Tab: zoom   hold Esc: menu");
 }
@@ -362,6 +462,7 @@ static void launch_crawl(void)
 static void launch_tiles(void)
 {
     char err[96];
+    if (tiles_missing() && !getenv("CZ_NO_INSTALL")) { ask_install(INST_TILES); return; }
     if (tiles_start(err, sizeof err) != 0) {
         snprintf(g_status_msg, sizeof g_status_msg, "%s", err);
         g_dirty = 1;
@@ -762,7 +863,7 @@ static int menu_items(item_t *items)
 {
     int n = 0;
     items[n++] = (item_t){"Play Crawl", "text, fast", M_PLAY};
-    items[n++] = (item_t){"Play with tiles", tiles_missing() ? "not installed" : "graphics, slower", M_TILES};
+    items[n++] = (item_t){"Play with tiles", tiles_missing() ? "not installed, Enter to install" : "graphics, slower", M_TILES};
     items[n++] = (item_t){"Keys & help", "", M_HELP};
     items[n++] = (item_t){"Exit", "back to launcher", M_QUIT};
     return n;
@@ -854,7 +955,7 @@ static const char *help_lines[] = {
     "Games save in ~/.crawl, shared by text and tiles.",
     "Ctrl+Q  quit for good: the character is lost!",
     "#ABOUT",
-    "Tiles mode needs crawl-tiles and xvfb; slower start.",
+    "Tiles mode needs crawl-tiles + xvfb; it offers to install.",
     "Dungeon Crawl Stone Soup from Debian (GPL-2.0+).",
     "This launcher is an unofficial port (MIT).",
 };
@@ -946,6 +1047,7 @@ static void render(void)
     switch (g_screen) {
     case S_MENU: render_menu(); break;
     case S_HELP: render_help(); break;
+    case S_INSTALL: render_install(); break;
     case S_TERM:
         render_term();
         if (g_ended) {
@@ -1019,6 +1121,11 @@ static void handle_key(const key_event_t *k)
             g_quit = 1;
         break;
     }
+    case S_INSTALL:
+        if (k->repeat) break;
+        if (k->type == K_ENTER || (k->type == K_CHAR && (k->ch == 'y' || k->ch == ' '))) run_install();
+        else if (k->type == K_ESC || (k->type == K_CHAR && k->ch == 'n')) g_screen = S_MENU;
+        break;
     case S_HELP:
         if (k->type == K_UP || (k->type == K_CHAR && (k->ch == 'k' || k->ch == 'f' || k->ch == 'w')))
             help_scroll_by(-1);
@@ -1038,7 +1145,10 @@ static void handle_key(const key_event_t *k)
         break;
     case S_TERM:
         if (g_ended) {
-            if (k->pressed && !k->repeat) { g_ended = 0; g_screen = S_MENU; g_esc_down_at = -1; }
+            if (k->pressed && !k->repeat) {
+                g_ended = 0; g_screen = S_MENU; g_esc_down_at = -1;
+                if (g_install_running) install_finished();
+            }
             break;
         }
         /* Tab is Crawl's auto-fight, so zoom is Fn+Tab, or holding Tab:

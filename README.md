@@ -73,6 +73,8 @@ On the main menu, **F / X** move the selection without Fn. Z and C work too. Cra
 
 The launcher shows the app as **DCSS**.
 
+If Crawl or the tiles packages aren't installed (for example after `dpkg -i`, or an install without Recommends), choosing them offers to install them. The app runs `apt-get update` and `apt-get install` (with `sudo` when not root) in its terminal view, so you can watch the progress and type a password if one is asked for. When it finishes, press any key and the game starts. The tiles install needs `crawl-tiles`, `xvfb`, `libx11-6`, `libxext6` and `libxtst6`.
+
 The Sym layer is read from `/usr/share/keymaps/tca8418_keypad_m5stack_keymap.map`, the same file the launcher uses. A built-in copy is used if that file is missing.
 
 ## Installing

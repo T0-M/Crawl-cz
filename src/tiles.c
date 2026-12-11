@@ -47,7 +47,7 @@ static int g_libs_ok = -1;
 
 static int load_libs(void)
 {
-    if (g_libs_ok >= 0) return g_libs_ok;
+    if (g_libs_ok > 0) return 1;      /* retry failures: they may get installed */
     void *x11 = dlopen("libX11.so.6", RTLD_NOW | RTLD_GLOBAL);
     void *xext = dlopen("libXext.so.6", RTLD_NOW | RTLD_GLOBAL);
     void *xtst = dlopen("libXtst.so.6", RTLD_NOW | RTLD_GLOBAL);
