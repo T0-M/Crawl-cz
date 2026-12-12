@@ -1,5 +1,5 @@
 # crawl-cz — build on the device (Debian Bookworm arm64) or any aarch64 Linux.
-VERSION ?= 1.3.0
+VERSION ?= 1.4.0
 CC      ?= gcc
 CFLAGS  ?= -O2
 VT      := third_party/libvterm

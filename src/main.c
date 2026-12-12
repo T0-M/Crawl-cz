@@ -88,6 +88,8 @@ static long g_tab_down_at = -1;        /* plain Tab held: zoom after TAB_HOLD_MS
 static int g_tab_hold_fired;
 static int g_esc_hold_fired;
 static char g_status_msg[96];
+static int g_seen_game;                /* the game screen has appeared this session */
+static int g_table_wrapped;            /* last text layout had to wrap a table row */
 static int g_ended;                    /* session over, waiting for a key */
 static int g_tiles;                    /* the session is crawl-tiles, not the terminal */
 
@@ -308,6 +310,7 @@ static int start_session(char *const argv[])
     g_pty = master;
     g_child = pid;
     g_ended = 0;
+    g_seen_game = 0;
     g_screen = S_TERM;
     g_dirty = 1;
     return 0;
@@ -781,46 +784,172 @@ static void render_game_xl(const layout_t *L)
 }
 
 /* Full-screen text (menus, inventory, character creation, help, the death
- * screen) in the current zoom font: blank-line runs shrink to one, long
- * lines wrap, and if it's still too tall Fn+K / Fn+L scroll it. */
-static int g_win_scroll, g_win_max_scroll, g_win_shown, g_win_page = 4;
+ * screen) in a readable font. The screen is cut into blocks at blank rows.
+ * In each block, columns that are blank on every row shrink to 2, so
+ * tables (the species and background lists) keep their columns but get
+ * narrower. Prose that Crawl wrapped at 80 columns is joined and re-wrapped
+ * to the screen width. If it's still too tall it scrolls: Up / Down (when
+ * there's no highlighted menu item to follow) and Fn+K / Fn+L. */
+#define TL_MAX (TERM_COLS * 2)
+typedef struct { short n, indent, hl, cur; short r[TL_MAX], c[TL_MAX]; } tline_t;
+static int g_win_scroll, g_win_max_scroll, g_win_shown, g_win_page = 4, g_win_follow;
+static int g_win_passed;         /* Up (-1) / Down (1) went on to Crawl at our edge */
 static uint32_t g_win_sig;
 
-static void render_text_zoom(void)
+static int tcell_blank(int r, int c)
 {
-    const font_t *f = view_font(g_view);
-    int cw = f->w, chh = view_cell_h(g_view);
-    const int ox = 2;
-    int cols = (SCREEN_W - ox - 3) / cw, rows_avail = SCREEN_H / chh;
-    static pline_t lines[TERM_ROWS * 4];
-    int nl = 0, prev_blank = 1, cursor_line = -1;
-    uint32_t sig = 2166136261u;
-    for (int r = 0; r < TERM_ROWS; r++) {
-        if (r < 3) for (int c = 0; c < TERM_COLS; c++) sig = (sig ^ cell_ch(r, c)) * 16777619u;
-        int got = panel_row(r, 0, TERM_COLS, cols, 0, lines + nl, 4);
-        if (got == 0) {
-            if (!prev_blank) lines[nl++] = (pline_t){.row = (short)r, .n = 0};
+    return cell_ch(r, c) == ' ' && !(g_cursor_visible && g_cursor.row == r && g_cursor.col == c);
+}
+
+static int tcell_hl(int r, int c)
+{
+    VTermScreenCell cell;
+    vterm_screen_get_cell(g_vs, (VTermPos){.row = r, .col = c}, &cell);
+    if (cell.attrs.reverse) return 1;
+    uint32_t bg = vcolor_rgb(cell.bg, 0);       /* an explicit black is no highlight */
+    return bg != C_BG && (bg & 0xe0e0e0) != 0;
+}
+
+static int row_first(int r) { for (int c = 0; c < TERM_COLS; c++) if (!tcell_blank(r, c)) return c; return -1; }
+static int row_last(int r) { for (int c = TERM_COLS - 1; c >= 0; c--) if (!tcell_blank(r, c)) return c; return -1; }
+static int word_len(int r, int c) { int n = 0; while (c + n < TERM_COLS && cell_ch(r, c + n) != ' ') n++; return n; }
+
+/* Word-wrap one logical line (cells lr/lc, n of them) into out[]. */
+static int wrap_cells(const short *lr, const short *lc, int n, int width, int cont_indent,
+                      tline_t *out, int max)
+{
+    if (n > width) {            /* a ruler (----, ====) that doesn't fit is cut */
+        int bar = 1;
+        for (int i = width; i < n && bar; i++) if (lr[i] >= 0 && !is_bar(cell_ch(lr[i], lc[i]))) bar = 0;
+        if (bar) n = width;
+    }
+    int k = 0, pos = 0, ind = 0;
+    while (pos < n && k < max) {
+        int w = width - ind, len = n - pos;
+        if (len > w) {
+            len = w;
+            for (int j = w; j > w / 2; j--)
+                if (lr[pos + j] < 0 || cell_ch(lr[pos + j], lc[pos + j]) == ' ') { len = j; break; }
+        }
+        tline_t *t = &out[k++];
+        t->n = (short)len; t->indent = (short)ind; t->hl = 0; t->cur = 0;
+        for (int i = 0; i < len; i++) {
+            t->r[i] = lr[pos + i]; t->c[i] = lc[pos + i];
+            if (lr[pos + i] >= 0) {
+                if (tcell_hl(lr[pos + i], lc[pos + i]) && cell_ch(lr[pos + i], lc[pos + i]) != ' ') t->hl = 1;
+                if (g_cursor_visible && g_cursor.row == lr[pos + i] && g_cursor.col == lc[pos + i]) t->cur = 1;
+            }
+        }
+        pos += len;
+        while (pos < n && (lr[pos] < 0 || cell_ch(lr[pos], lc[pos]) == ' ')) pos++;
+        ind = cont_indent;
+    }
+    return k;
+}
+
+static int layout_text(int width, tline_t *out, int max)
+{
+    static short lr[TERM_COLS * TERM_ROWS], lc[TERM_COLS * TERM_ROWS];
+    int nl = 0, prev_blank = 1;
+    g_table_wrapped = 0;
+    for (int r = 0; r < TERM_ROWS && nl < max;) {
+        if (row_last(r) < 0) {
+            if (!prev_blank) out[nl++] = (tline_t){.n = 0};
             prev_blank = 1;
+            r++;
             continue;
         }
-        if (g_cursor_visible && g_cursor.row == r) cursor_line = nl + got - 1;
-        nl += got;
+        int e = r;
+        while (e < TERM_ROWS && row_last(e) >= 0) e++;
+        /* columns to keep: runs of columns blank on every row shrink to 2 */
+        char keep[TERM_COLS];
+        int run = 0;
+        for (int c = 0; c < TERM_COLS; c++) {
+            int blank = 1;
+            for (int rr = r; rr < e && blank; rr++) if (!tcell_blank(rr, c)) blank = 0;
+            run = blank ? run + 1 : 0;
+            keep[c] = !blank || run <= 2;
+        }
+        for (int rr = r; rr < e && nl < max;) {
+            int n = 0, joined = 0, first = row_first(rr);
+            for (;;) {
+                int last = row_last(rr);
+                for (int c = 0; c <= last; c++) if (keep[c]) { lr[n] = (short)rr; lc[n] = (short)c; n++; }
+                /* Crawl wrapped this prose at 80 columns: carry on with the next row */
+                /* (the next row's first word wouldn't have fitted on this one) */
+                if (rr + 1 < e && row_first(rr + 1) == first &&
+                    last + 2 + word_len(rr + 1, first) > 74 &&
+                    cell_ch(rr, last) != '-' && cell_ch(rr, last) != '=') {
+                    lr[n] = -1; lc[n] = -1; n++;
+                    rr++;
+                    joined = 1;
+                    continue;
+                }
+                rr++;
+                break;
+            }
+            if (e - r == 1) joined = 1;     /* a lone row is prose, not a table */
+            int got = wrap_cells(lr, lc, n, width, joined ? 0 : 2, out + nl, max - nl);
+            if (got > 1 && !joined) {
+                /* a table row has a wide gap (3+ blank cells) between columns */
+                int gap = 0, seen = 0;
+                for (int i = 0; i < n && !g_table_wrapped; i++) {
+                    if (i > 0 && lr[i] == lr[i - 1] && lc[i] - lc[i - 1] > 3 && seen) g_table_wrapped = 1;
+                    if (cell_ch(lr[i], lc[i]) == ' ') { if (++gap >= 3 && seen) g_table_wrapped = 1; }
+                    else { gap = 0; seen = 1; }
+                }
+            }
+            nl += got;
+        }
         prev_blank = 0;
+        r = e;
     }
-    while (nl > 0 && lines[nl - 1].n == 0) nl--;
-    if (sig != g_win_sig) { g_win_sig = sig; g_win_scroll = 0; }
+    while (nl > 0 && out[nl - 1].n == 0) nl--;
+    return nl;
+}
+
+static void render_text_view(const font_t *f, int chh)
+{
+    int cw = f->w;
+    const int ox = 2;
+    int cols = (SCREEN_W - ox - 3) / cw, rows_avail = SCREEN_H / chh;
+    static tline_t lines[TERM_ROWS * 4];
+    int nl = layout_text(cols, lines, TERM_ROWS * 4);
+    uint32_t sig = 2166136261u;
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < TERM_COLS; c++) sig = (sig ^ cell_ch(r, c)) * 16777619u;
+    if (sig != g_win_sig) {
+        /* new text; if Crawl scrolled its own page on from our edge, stay at that edge */
+        g_win_sig = sig;
+        g_win_scroll = g_win_passed > 0 ? 1 << 20 : 0;
+        g_win_follow = -2;
+    }
+    g_win_passed = 0;
     g_win_page = rows_avail > 2 ? rows_avail - 1 : 1;
     g_win_max_scroll = nl > rows_avail ? nl - rows_avail : 0;
-    if (cursor_line >= 0) {
-        if (cursor_line < g_win_scroll) g_win_scroll = cursor_line;
-        if (cursor_line >= g_win_scroll + rows_avail) g_win_scroll = cursor_line - rows_avail + 1;
+    /* keep the text cursor, or else the highlighted menu item, in view
+     * (only when it moves, so Up/Down scrolling isn't undone) */
+    int target = -1, hl = 0;
+    for (int i = 0; i < nl; i++) if (lines[i].cur) { target = i; break; }
+    for (int i = 0; i < nl; i++) if (lines[i].hl) { hl = 1; if (target < 0) target = i; }
+    g_win_shown = hl ? 2 : 1;
+    if (target >= 0 && target != g_win_follow) {
+        if (target < g_win_scroll) g_win_scroll = target;
+        if (target >= g_win_scroll + rows_avail) g_win_scroll = target - rows_avail + 1;
     }
+    g_win_follow = target;
     if (g_win_scroll > g_win_max_scroll) g_win_scroll = g_win_max_scroll;
     if (g_win_scroll < 0) g_win_scroll = 0;
-    g_win_shown = 1;
     int shown = nl - g_win_scroll < rows_avail ? nl - g_win_scroll : rows_avail;
     int y = g_win_max_scroll ? 0 : (SCREEN_H - shown * chh) / 2;
-    for (int i = 0; i < shown; i++, y += chh) draw_pline(f, cw, chh, ox, y, &lines[g_win_scroll + i]);
+    for (int i = 0; i < shown; i++, y += chh) {
+        const tline_t *t = &lines[g_win_scroll + i];
+        for (int j = 0; j < t->n; j++) {
+            int x = ox + (t->indent + j) * cw;
+            if (t->r[j] < 0) draw_cell(f, x, y, cw, chh, ' ', C_FG, C_BG, 0);
+            else render_term_cell(f, cw, chh, x, y, t->r[j], t->c[j]);
+        }
+    }
     if (g_win_max_scroll) {
         int bh = SCREEN_H * rows_avail / nl;
         if (bh < 6) bh = 6;
@@ -829,6 +958,8 @@ static void render_text_zoom(void)
         fb_rect(&g_fb, SCREEN_W - 2, by, 2, bh, C_ACCENT);
     }
 }
+
+static void render_text_zoom(void) { render_text_view(view_font(g_view), view_cell_h(g_view)); }
 
 static void render_term(void)
 {
@@ -841,6 +972,20 @@ static void render_term(void)
     int cw = f->w, chh = view_cell_h(g_view);
     fb_clear(&g_fb, C_BG);
     g_win_shown = 0;
+    layout_t L;
+    int game = detect_game(&L);
+    if (game) g_seen_game = 1;
+    /* Until the game itself appears (the start menu, species and background
+     * choice), Fit shows text screens readable instead of at 4x7. */
+    if (g_view == V_FIT && !game && !g_seen_game) {
+        /* the 6x10 font, unless that would break a table's rows; prose
+         * just wraps, and anything too tall scrolls */
+        static tline_t probe[TERM_ROWS * 4];
+        layout_text((SCREEN_W - 5) / font_large.w, probe, TERM_ROWS * 4);
+        const font_t *tf = g_table_wrapped ? &font_medium : &font_large;
+        render_text_view(tf, tf->h);
+        return;
+    }
     if (g_view == V_FIT) {
         int oy = (SCREEN_H - TERM_ROWS * chh) / 2;
         for (int r = 0; r < TERM_ROWS; r++)
@@ -848,8 +993,7 @@ static void render_term(void)
                 render_term_cell(f, cw, chh, c * cw, oy + r * chh, r, c);
         return;
     }
-    layout_t L;
-    if (!detect_game(&L)) { render_text_zoom(); return; }
+    if (!game) { render_text_zoom(); return; }
     if (g_view == V_MEDIUM) render_game_medium(&L);
     else if (g_view == V_LARGE) render_game_large(&L);
     else render_game_xl(&L);
@@ -926,6 +1070,7 @@ static const char *help_lines[] = {
     "Hold Esc     pause menu: zoom, this help, save",
     "Hold Tab     zoom: Fit / Medium / Large / XL",
     "Fn+K / Fn+L  page up / down (long menus too)",
+    "Up / Down    scroll long text pages (Crawl's help)",
     "Fn+N / Fn+M  Home / End",
     "Esc (tap)    cancel, close Crawl's menus",
     "Sym + key    the symbol printed on the key",
@@ -1175,6 +1320,15 @@ static void handle_key(const key_event_t *k)
             tiles_key(k);
             break;
         }
+        /* Up/Down scroll a long text screen that has no highlighted item;
+         * at either end they go to Crawl as usual. */
+        if (g_win_shown == 1 && g_win_max_scroll && !(k->mods & (MOD_SHIFT | MOD_CTRL | MOD_ALT)) &&
+            ((k->type == K_UP && g_win_scroll > 0) || (k->type == K_DOWN && g_win_scroll < g_win_max_scroll))) {
+            g_win_scroll += k->type == K_DOWN ? 1 : -1;
+            break;
+        }
+        if (g_win_shown == 1 && g_win_max_scroll && (k->type == K_UP || k->type == K_DOWN))
+            g_win_passed = k->type == K_DOWN ? 1 : -1;
         if (g_win_shown && g_win_max_scroll && (k->type == K_PGUP || k->type == K_PGDN) &&
             ((k->type == K_PGUP && g_win_scroll > 0) || (k->type == K_PGDN && g_win_scroll < g_win_max_scroll))) {
             int step = g_win_page;
