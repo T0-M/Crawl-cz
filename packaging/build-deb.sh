@@ -28,8 +28,7 @@ Version: $VERSION
 Architecture: $ARCH
 Maintainer: $MAINTAINER
 Installed-Size: $SIZE
-Depends: libc6 (>= 2.34), crawl
-Recommends: crawl-tiles, xvfb, libxtst6, libxext6, libx11-6
+Depends: libc6 (>= 2.34), crawl, crawl-tiles, xvfb, libx11-6, libxext6, libxtst6
 Section: games
 Priority: optional
 Homepage: https://github.com/T0-M/crawl-cz

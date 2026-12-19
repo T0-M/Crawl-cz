@@ -365,6 +365,23 @@ static const char *install_pkgs(int what)
     return what == INST_TILES ? "crawl crawl-tiles xvfb libx11-6 libxext6 libxtst6" : "crawl";
 }
 
+/* Launchers that sandbox apps set "no new privileges", and then sudo can't
+ * work at all: say so instead of offering an install that will fail. */
+static int can_install(void)
+{
+    if (getenv("CZ_NO_NEW_PRIVS")) return 0;         /* testing */
+    if (getuid() == 0) return 1;
+    FILE *f = fopen("/proc/self/status", "r");
+    char line[128];
+    int nnp = 0;
+    if (f) {
+        while (fgets(line, sizeof line, f))
+            if (!strncmp(line, "NoNewPrivs:", 11)) nnp = atoi(line + 11);
+        fclose(f);
+    }
+    return !nnp;
+}
+
 static void ask_install(int what)
 {
     g_install_what = what;
@@ -435,10 +452,22 @@ static void render_install(void)
         "and downloads about 15-25 MB. If asked,",
         "type your password.",
     };
-    const char **l = tiles ? l_tiles : l_crawl;
-    int n = tiles ? (int)(sizeof l_tiles / sizeof *l_tiles) : (int)(sizeof l_crawl / sizeof *l_crawl);
+    const char *l_blocked[] = {
+        tiles ? "Tiles mode needs crawl-tiles and xvfb, which" : "Debian's crawl package isn't installed yet,",
+        tiles ? "aren't installed yet, and the launcher doesn't" : "and the launcher doesn't let apps use sudo",
+        tiles ? "let apps use sudo to install them." : "to install it.",
+        "",
+        "Reinstall DCSS from the App Store: version 1.5",
+        "and later installs everything it needs. Or, in",
+        "a terminal or over ssh, run:",
+        tiles ? "  sudo apt install crawl-tiles xvfb libxtst6" : "  sudo apt install crawl",
+    };
+    int ok = can_install();
+    const char **l = !ok ? l_blocked : tiles ? l_tiles : l_crawl;
+    int n = !ok ? (int)(sizeof l_blocked / sizeof *l_blocked)
+          : tiles ? (int)(sizeof l_tiles / sizeof *l_tiles) : (int)(sizeof l_crawl / sizeof *l_crawl);
     for (int i = 0; i < n; i++) draw_text(f, 8, 18 + i * 11, l[i], C_FG, C_BG);
-    const char *opt = "Enter: install      Esc: back";
+    const char *opt = ok ? "Enter: install      Esc: back" : "Esc or Enter: back";
     int w = (int)strlen(opt) * font_large.w + 16;
     int x = (SCREEN_W - w) / 2, y = SCREEN_H - font_large.h - 18;
     fb_rect(&g_fb, x, y - 3, w, font_large.h + 6, C_SEL);
@@ -1268,7 +1297,8 @@ static void handle_key(const key_event_t *k)
     }
     case S_INSTALL:
         if (k->repeat) break;
-        if (k->type == K_ENTER || (k->type == K_CHAR && (k->ch == 'y' || k->ch == ' '))) run_install();
+        if (!can_install()) { if (k->type == K_ENTER || k->type == K_ESC || k->type == K_CHAR) g_screen = S_MENU; }
+        else if (k->type == K_ENTER || (k->type == K_CHAR && (k->ch == 'y' || k->ch == ' '))) run_install();
         else if (k->type == K_ESC || (k->type == K_CHAR && k->ch == 'n')) g_screen = S_MENU;
         break;
     case S_HELP:
